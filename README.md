@@ -5,6 +5,8 @@
 > secret IS the money - and it is built so that no crash, timeout or lying
 > mint can part you from one.
 
+**Needs:** Node.js 22.19+. Internet access to a mint over HTTP, and Lightning bearer notes as the money. A Nostr Wallet Connect link to an existing wallet only for the optional Lightning arm.
+
 An independent implementation - not a fork of the reference wallet - that
 dogfoods the ForgeSworn stack end to end:
 
