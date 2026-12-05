@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.32.0 - 2026-12-05
 
 Support mints that implement the LUD-25 and LUD-26 wire format exercised
 by `lnurlcash-conformance` 0.19.0. Persist exact mint quotes, replay staged
