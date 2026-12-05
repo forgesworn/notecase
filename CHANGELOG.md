@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.32.3 - 2026-12-05
+
+Give Heartwood time to answer address-share lookups and scan claims when a
+new wallet pairing needs identity approval on the signer.
+
 ## 0.32.2 - 2026-12-05
 
 Use tagged LUD-26 address proofs with compatible Heartwood firmware at mints
