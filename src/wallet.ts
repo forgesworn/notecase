@@ -3235,9 +3235,10 @@ export class Wallet {
     }
 
     const server = this.addressServer(entry)
+    const {protocol} = await fetchPayRequest(entry.payUrl, this.opts)
     const {result: moved} = await this.withKeyOnFile(entry.host, address, async onFile => {
       const {share} = await this.withFreshShare(entry.host, share =>
-        updateAddress(server, name, onFile.key, share.cx1, share.key, {...this.opts, ...(entry.protocol ? {protocol: entry.protocol} : {})})
+        updateAddress(server, name, onFile.key, share.cx1, share.key, {...this.opts, ...(protocol ? {protocol} : {})})
       )
       return share
     })
@@ -3257,8 +3258,9 @@ export class Wallet {
     const {name, entry, address} = this.nameTarget(options, 'This wallet has no lightning address recorded.')
     await this.ensureNostrIdentity()
     const server = this.addressServer(entry)
+    const {protocol} = await fetchPayRequest(entry.payUrl, this.opts)
     await this.withKeyOnFile(entry.host, address, onFile =>
-      unregisterAddress(server, name, onFile.key, {...this.opts, ...(entry.protocol ? {protocol: entry.protocol} : {})})
+      unregisterAddress(server, name, onFile.key, {...this.opts, ...(protocol ? {protocol} : {})})
     )
     if (this.data.settings.nameKeys) delete this.data.settings.nameKeys[address]
     this.dropHeldName(address)
