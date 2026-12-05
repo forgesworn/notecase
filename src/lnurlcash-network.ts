@@ -1,4 +1,5 @@
 import * as kit from '@lnurlcash/kit'
+import * as current from '@lnurlcash/kit-next'
 import {bytesToHex} from '@noble/hashes/utils.js'
 import {defaultRandomSecret, type RandomSecret} from './lnurlcash-policy.js'
 import {ProtocolError} from './lnurlcash-errors.js'
@@ -17,24 +18,42 @@ export type LnurlcashOptions = {
   retryMutations?: number
   mutationRetries?: number
   h?: string
+  protocol?: 'post-swap'
   // How long a scan waits on a mint's "rate limited" before asking again.
   rateLimitBackoffMs?: number
 }
 
 const configure = (options: LnurlcashOptions = {}): void => {
-  kit.configureNetworkGuard(() => {
+  const guard = () => {
     if (options.offline) throw new Error('Offline mode is on.')
-  })
+  }
+  kit.configureNetworkGuard(guard)
+  current.configureNetworkGuard(guard)
   const fetchImpl = options.fetch ?? globalThis.fetch
-  kit.configureTransport((url, signal, method, body) =>
+  const transport: current.Transport = (url, signal, method, body) =>
     fetchImpl(String(url), {
       method,
+      redirect: 'manual',
       signal: options.timeoutMs === undefined ? signal : AbortSignal.timeout(options.timeoutMs),
       // LUD-26 registration goes as a form, which needs no CORS preflight.
       ...(body === undefined ? {} : {body, headers: {'content-type': 'application/x-www-form-urlencoded'}})
     })
-  )
+  kit.configureTransport(transport)
+  current.configureTransport(transport)
   kit.configureSecretProvider(() => (options.randomSecret ?? defaultRandomSecret)())
+}
+
+const withCurrentKit = async <T>(run: () => Promise<T>): Promise<T> => {
+  try {
+    return await run()
+  } catch (error) {
+    if (error instanceof current.ServiceError) throw kit.classifyNoteError(new kit.ServiceError(error.reason))
+    if (error instanceof current.PendingNoteError) throw new kit.PendingNoteError()
+    if (error instanceof current.NoteUnknownError) throw new kit.NoteUnknownError(error.message)
+    if (error instanceof current.NoteSpentError) throw new kit.NoteSpentError(error.message)
+    if (error instanceof current.AmbiguousMintError) throw new kit.AmbiguousMintError(error.message)
+    throw error
+  }
 }
 
 // ---- every mint generation at once ----
@@ -79,7 +98,7 @@ const HEX64 = /^[0-9a-f]{64}$/i
 const mintGet = async (url: URL): Promise<Record<string, unknown>> => {
   let body: unknown
   try {
-    body = await kit.lnurlFetch(url)
+    body = await withCurrentKit(() => current.lnurlFetch(url))
   } catch (error) {
     if (error instanceof kit.ServiceError && error.reason === 'pending') throw new kit.PendingNoteError()
     if (error instanceof kit.AmbiguousMintError || !(error instanceof Error)) throw error
@@ -118,21 +137,34 @@ const lookupBySpend = async (
   if (body.k1 !== undefined && (typeof body.k1 !== 'string' || body.k1.trim().toLowerCase() !== k1.toLowerCase())) {
     throw new ProtocolError('Service echoed back a different k1 than queried.')
   }
-  const {c: rawCertificate, mintPubkey: _rawMintPubkey, ...rest} = body
+  return {...parseWithdraw(body, options), k1}
+}
+
+const parseWithdraw = (
+  body: Record<string, unknown>,
+  options: LnurlcashOptions
+): kit.HashWithdrawRequestInfo & WithdrawInfoExtensions => {
+  const cash = current.lnurlcashOf(body)
+  const {c: rawCertificate, mintPubkey: _rawMintPubkey, lnurlcash: _cash, ...rest} = body
   let mintPubkey: string | undefined
   try {
-    mintPubkey = kit.parseMintKey(body).mintPubkey
+    mintPubkey = kit.parseMintKey(cash ?? body).mintPubkey
   } catch (error) {
     // receive() deliberately accepts a mint with no signing key of its own.
-    if (options.requireMintPubkey !== false) throw error
+    if (cash || options.requireMintPubkey !== false) throw error
   }
-  const c = typeof rawCertificate === 'string' && kit.isCs1WithAmount(rawCertificate) ? rawCertificate.trim() : undefined
+  if (cash && (typeof body.payLink !== 'string' || !kit.isAllowedServiceUrl(body.payLink))) {
+    throw new ProtocolError('Service returned an LNURLcash note without a valid payLink.')
+  }
+  const certificate = cash ? cash.c : rawCertificate
+  const validCertificate = cash ? current.isCs1WithAmount : kit.isCs1WithAmount
+  const c = typeof certificate === 'string' && validCertificate(certificate) ? certificate.trim() : undefined
   return {
     ...rest,
     ...(mintPubkey ? {mintPubkey} : {}),
     ...(c ? {c} : {}),
-    k1
-  } as kit.WithdrawRequestInfo & WithdrawInfoExtensions
+    ...(cash ? {protocol: 'post-swap', ...(current.readFees(cash.fees) ? {mintFee: current.readFees(cash.fees)} : {})} : {})
+  } as kit.HashWithdrawRequestInfo & WithdrawInfoExtensions
 }
 
 // What a mutation's answer certifies an output with: the current `c`
@@ -208,7 +240,31 @@ const serviceJson = async (url: string, options: LnurlcashOptions): Promise<Reco
 
 export const fetchPayRequest = async (url: string, options: LnurlcashOptions = {}) => {
   configure(options)
-  return kit.fetchPayRequest(url)
+  let body
+  try {
+    body = await current.lnurlFetch(url)
+  } catch (error) {
+    if (error instanceof current.ServiceError) throw new kit.ServiceError(error.reason)
+    if (error instanceof current.AmbiguousMintError) throw new kit.AmbiguousMintError(error.message)
+    throw error
+  }
+  if (body.tag !== 'payRequest' || typeof body.callback !== 'string') {
+    throw new ProtocolError('Not a payRequest (unexpected response).')
+  }
+  const cash = current.lnurlcashOf(body)
+  const {lnurlcash: _cash, ...rest} = body
+  const mintFee = cash ? current.readFees(cash.fees) : typeof body.metadata === 'string' ? kit.parseMintFee(body.metadata) : null
+  return {
+    ...rest,
+    ...(cash ? {
+      protocol: 'post-swap',
+      withdrawLink: typeof cash.withdrawLink === 'string' ? cash.withdrawLink : undefined,
+      ...kit.parseMintKey(cash)
+    } : {}),
+    mintFee: mintFee ?? undefined,
+    mintToHash: body.mintToHash === true,
+    commentAllowed: typeof body.commentAllowed === 'number' ? body.commentAllowed : undefined
+  } as Awaited<ReturnType<typeof kit.fetchPayRequest>> & {protocol?: 'post-swap'}
 }
 
 // ---- LUD-26: a Lightning Address registered to a share ----
@@ -228,6 +284,9 @@ export const registerAddress = async (
   npub?: string
 ): Promise<{pr?: string}> => {
   configure(options)
+  if (options.protocol === 'post-swap') {
+    return withCurrentKit(() => current.registerUsername(server, username, share, shareKey, npub))
+  }
   return kit.registerUsername(server, username, share, shareKey, npub)
 }
 
@@ -240,7 +299,11 @@ export const updateAddress = async (
   options: LnurlcashOptions = {}
 ): Promise<void> => {
   configure(options)
-  await kit.updateUsername(server, username, currentKey, next, nextKey)
+  if (options.protocol === 'post-swap') {
+    await withCurrentKit(() => current.updateUsername(server, username, currentKey, next, nextKey))
+  } else {
+    await kit.updateUsername(server, username, currentKey, next, nextKey)
+  }
 }
 
 export const unregisterAddress = async (
@@ -250,7 +313,11 @@ export const unregisterAddress = async (
   options: LnurlcashOptions = {}
 ): Promise<void> => {
   configure(options)
-  await kit.unregisterUsername(server, username, currentKey)
+  if (options.protocol === 'post-swap') {
+    await withCurrentKit(() => current.unregisterUsername(server, username, currentKey))
+  } else {
+    await kit.unregisterUsername(server, username, currentKey)
+  }
 }
 
 // An unregister whose proof was signed elsewhere, by a heartwood holding
@@ -302,7 +369,7 @@ export const updateAddressWithProofs = async (
 // LUD-26's internal transfer: the note goes to the address's own callback,
 // at its full value, and the mint credits it to the payee's share free.
 export const sendNoteToAddress = async (
-  payee: kit.InternalTransferPayee,
+  payee: kit.InternalTransferPayee & {protocol?: 'post-swap'},
   noteUrl: string,
   k1: string,
   amountMsat: number,
@@ -310,7 +377,11 @@ export const sendNoteToAddress = async (
 ): Promise<void> => {
   configure(options)
   try {
-    await kit.sendNoteInternally(payee, noteUrl, k1, amountMsat)
+    if (payee.protocol === 'post-swap') {
+      await withCurrentKit(() => current.sendNoteInternally(payee, noteUrl, k1, amountMsat))
+    } else {
+      await kit.sendNoteInternally(payee, noteUrl, k1, amountMsat)
+    }
   } catch (err) {
     // the kit throws every refusal as it came; "pending" and "already in
     // use" say something about the note, so they are named as such
@@ -341,7 +412,7 @@ export const fetchMintAddress = async (
   return body
 }
 
-export type WithdrawInfoExtensions = {payLink?: string}
+export type WithdrawInfoExtensions = {payLink?: string; protocol?: 'post-swap'; mintFee?: kit.MintFee}
 
 // A ck1 or a cw1 names its note by Q, so it is looked up by the note rather
 // than by the spend. A cw1 is checked here first wherever this wallet can
@@ -363,8 +434,8 @@ const fetchSpendInfo = async (
   lookup.searchParams.delete('c')
   const outputKey = kit.ck1Pubkey(k1)
   if (outputKey) {
-    const info = await kit.fetchNoteInfoByPubkey(lookup.toString(), kit.encodeCp1(outputKey))
-    return {...info, k1} as kit.WithdrawRequestInfo & WithdrawInfoExtensions
+    const info = await lookupByRef(lookup.toString(), kit.encodeCp1(outputKey), options)
+    return {...info, k1}
   }
   const cw1 = decodeCw1(k1)
   if (!cw1) throw new ProtocolError('That k1 is not a spend of any note.')
@@ -377,14 +448,14 @@ const fetchSpendInfo = async (
     // is asked after by its Q directly.
     const info = bearer.canonical
       ? await lookupByHash(lookup.toString(), bytesToHex(bearer.h), options)
-      : await kit.fetchNoteInfoByPubkey(lookup.toString(), kit.encodeCp1(cw1.outputKey))
-    return {...info, k1} as kit.WithdrawRequestInfo & WithdrawInfoExtensions
+      : await lookupByRef(lookup.toString(), kit.encodeCp1(cw1.outputKey), options)
+    return {...info, k1}
   }
   if (bearerHashOfLeaf(cw1.script)) throw new ProtocolError('This cw1 carries a witness that does not open its hashlock.')
-  // Any other script needs an interpreter this wallet does not carry, so the
-  // mint is asked to judge the spend itself: LUD-25 has it verify a spend in
-  // full before answering the GET. It sees nothing it would not see at the
-  // callback, which is where this spend is going next.
+  const ref = kit.encodeCp1(cw1.outputKey)
+  const info = await lookupByRef(lookup.toString(), ref, options)
+  if (info.protocol || options.protocol) return {...info, k1}
+  // Older mints can judge a script witness through their spend lookup.
   const raw = new URL(url)
   raw.searchParams.delete('sig')
   raw.searchParams.delete('c')
@@ -397,52 +468,74 @@ const fetchSpendInfo = async (
   if (typeof body.k1 !== 'string' || body.k1.toLowerCase() !== k1.toLowerCase()) {
     throw new ProtocolError('Service echoed back a different k1 than queried.')
   }
-  const mintPubkey = typeof body.mintPubkey === 'string' && kit.MINT_PUBKEY_PATTERN.test(body.mintPubkey)
-    ? body.mintPubkey.toLowerCase()
-    : undefined
-  if (!mintPubkey && options.requireMintPubkey !== false) {
-    throw new Error('SERVICE did not publish a valid persistent signing key (mintPubkey).')
-  }
-  return {
-    ...body,
-    ...(mintPubkey ? {mintPubkey} : {}),
-    k1
-  } as kit.WithdrawRequestInfo & WithdrawInfoExtensions
+  return {...parseWithdraw(body, options), k1}
 }
 
 // A lookup by a bearer note's h (sent as its cp1), tolerating the mint with
 // no signing key that receive() deliberately accepts.
-const lookupByHash = async (
+const lookupByRef = async (
   url: string,
-  hash: string,
+  ref: string,
   options: LnurlcashOptions
 ): Promise<kit.HashWithdrawRequestInfo & WithdrawInfoExtensions> => {
-  try {
-    return await kit.fetchNoteInfoByHash(url, hash) as kit.HashWithdrawRequestInfo & WithdrawInfoExtensions
-  } catch (error) {
-    if (options.requireMintPubkey !== false || !(error instanceof Error) || !/mintPubkey/.test(error.message)) throw error
-    const lookup = new URL(url)
-    lookup.searchParams.set('p', kit.noteRef(hash))
-    const body = await serviceJson(lookup.toString(), options)
-    if (
-      body.tag !== 'withdrawRequest' ||
-      typeof body.callback !== 'string' ||
-      typeof body.maxWithdrawable !== 'number'
-    ) throw error
-    return body as kit.HashWithdrawRequestInfo & WithdrawInfoExtensions
+  const lookup = new URL(url)
+  for (const field of ['k1', 'c', 'sig', 'amount']) lookup.searchParams.delete(field)
+  lookup.searchParams.set('p', ref)
+  const body = await mintGet(lookup)
+  if (
+    body.tag !== 'withdrawRequest' ||
+    typeof body.callback !== 'string' ||
+    typeof body.maxWithdrawable !== 'number' ||
+    !Number.isSafeInteger(body.maxWithdrawable) ||
+    body.maxWithdrawable < 0 || body.k1 !== undefined
+  ) throw new ProtocolError('Not a hash-only withdrawRequest (unexpected response).')
+  const info = parseWithdraw(body, options)
+  if (info.protocol && info.maxWithdrawable > 0) {
+    const outputKey = current.decodeCp1(ref)
+    const noteId = outputKey ? bytesToHex(outputKey) : current.bearerNoteIdOfHash(ref)
+    if (!info.c || !info.mintPubkey || current.verifyNoteSignatureForKey(
+      noteId, url, info.maxWithdrawable, info.c, info.mintPubkey
+    ) === null) throw new ProtocolError('The mint returned an invalid note certificate.')
   }
+  return info
 }
 
-// A ck1 or cw1 goes through fetchSpendInfo; a bearer preimage is asked
-// after by itself, `?k1=`, the lookup every mint generation answers.
+const lookupByHash = (url: string, hash: string, options: LnurlcashOptions) =>
+  lookupByRef(url, kit.noteRef(hash), options)
+
+// Ask for bearer notes by commitment. Old mints that only implement the
+// spend lookup can still redeem the notes they issued.
 export const fetchNoteInfo = async (
   url: string,
   options: LnurlcashOptions = {}
 ): Promise<kit.WithdrawRequestInfo & WithdrawInfoExtensions> => {
   configure(options)
   const queried = kit.requireNoteK1(url)
-  if (!kit.isPreimage(queried)) return fetchSpendInfo(url, queried, options)
-  return lookupBySpend(url, queried.trim().toLowerCase(), options)
+  const signature = kit.noteSignature(url)
+  const currentNote = options.protocol === 'post-swap' || (signature && current.isCs1WithAmount(signature))
+  let info: kit.WithdrawRequestInfo & WithdrawInfoExtensions
+  if (kit.isPreimage(queried)) {
+    const k1 = queried.trim().toLowerCase()
+    if (currentNote) {
+      info = {...await lookupByHash(url, kit.hashK1(k1), options), k1}
+    } else {
+      // Use the commitment response when it identifies a current mint. An
+      // older mint may accept p but still require k1 for its voucher flow.
+      let lookup: Awaited<ReturnType<typeof lookupByHash>> | undefined
+      try {
+        lookup = await lookupByHash(url, kit.hashK1(k1), options)
+      } catch (err) {
+        if (!(err instanceof kit.ServiceError || err instanceof kit.NoteUnknownError ||
+          err instanceof kit.NoteSpentError || err instanceof kit.PendingNoteError)) throw err
+      }
+      info = lookup?.protocol ? {...lookup, k1} : await lookupBySpend(url, k1, options)
+    }
+  } else {
+    info = await fetchSpendInfo(url, queried, {...options, ...(currentNote ? {protocol: 'post-swap'} : {})})
+  }
+  if (currentNote && !info.protocol) throw new ProtocolError('The mint stopped returning LNURLcash note information.')
+  if (info.protocol === 'post-swap' && info.maxWithdrawable === 0) throw new kit.PendingNoteError()
+  return info
 }
 
 export type DisclosedWithdrawInfo = {
@@ -464,6 +557,7 @@ export const fetchNoteInfoDisclosingK1 = async (
   const k1 = kit.noteK1(url)
   if (!k1) throw new ProtocolError('That note URL carries no k1.')
   const info = await lookupBySpend(url, k1, {...options, requireMintPubkey: false})
+  if (info.protocol === 'post-swap' && info.maxWithdrawable === 0) throw new kit.PendingNoteError()
   return {...info, tag: 'withdrawRequest', callback: info.callback, k1, maxWithdrawable: info.maxWithdrawable}
 }
 
@@ -473,7 +567,8 @@ export const fetchNoteInfoByHash = async (
   options: LnurlcashOptions = {}
 ): Promise<kit.HashWithdrawRequestInfo & WithdrawInfoExtensions> => {
   configure(options)
-  return kit.fetchNoteInfoByHash(url, hash) as Promise<kit.HashWithdrawRequestInfo & WithdrawInfoExtensions>
+  if (!HEX64.test(hash)) throw new ProtocolError('A note hash must be 32 bytes of hex.')
+  return lookupByHash(url, hash, options)
 }
 
 export const fetchNoteInfoByPubkey = async (
@@ -482,12 +577,23 @@ export const fetchNoteInfoByPubkey = async (
   options: LnurlcashOptions = {}
 ): Promise<kit.HashWithdrawRequestInfo & WithdrawInfoExtensions> => {
   configure(options)
-  return kit.fetchNoteInfoByPubkey(url, cp1) as Promise<kit.HashWithdrawRequestInfo & WithdrawInfoExtensions>
+  if (!kit.isPubkeyCommitment(cp1)) throw new ProtocolError('A note pubkey must be a valid cp1 value.')
+  return lookupByRef(url, cp1, options)
 }
 
 export const fetchInvoiceVerification = async (url: string, options: LnurlcashOptions = {}) => {
   configure(options)
   return kit.fetchInvoiceVerification(url)
+}
+
+export const fetchMeltState = async (url: string, pr: string, options: LnurlcashOptions = {}) => {
+  configure(options)
+  try {
+    return await current.fetchMeltState(url, pr)
+  } catch (error) {
+    if (error instanceof current.ServiceError) return {state: 'failed' as const}
+    throw error
+  }
 }
 
 // The kit's probe, over this wallet's own lookup, so a ck1 signed for its
@@ -512,7 +618,7 @@ export const meltNote = async (
   options: LnurlcashOptions = {}
 ) => {
   configure(options)
-  return kit.meltNote(callback, k1, invoice)
+  return withCurrentKit(() => current.meltNote(callback, k1, invoice))
 }
 
 // A reference mint without a signing key can confirm a legacy hash mutation
@@ -532,6 +638,7 @@ export const rotateNoteWithHash = async (
   options: LnurlcashOptions = {}
 ): Promise<CompatibleHashedMutationResult> => {
   configure(options)
+  if (options.protocol === 'post-swap') return withCurrentKit(() => current.rotateNoteWithHash(callback, k1, hash))
   if (HEX64.test(hash.trim())) {
     const body = await mutateToHashes(callback, [k1], {h: hash})
     const signature = outputCertificate(body, 'c', 'sig')
@@ -558,6 +665,9 @@ export const splitNoteWithHash = async (
   options: LnurlcashOptions = {}
 ): Promise<CompatibleHashedSplitResult> => {
   configure(options)
+  if (options.protocol === 'post-swap') {
+    return withCurrentKit(() => current.splitNoteWithHash(callback, k1s, amountMsat, hash, changeHash))
+  }
   if (HEX64.test(hash.trim()) && HEX64.test(changeHash.trim())) {
     const body = await mutateToHashes(callback, k1s, {h: hash, h2: changeHash, amountMsat})
     const signature = outputCertificate(body, 'c', 'sig')
@@ -586,6 +696,7 @@ export const mergeNotesWithHash = async (
   options: LnurlcashOptions = {}
 ): Promise<CompatibleHashedMutationResult> => {
   configure(options)
+  if (options.protocol === 'post-swap') return withCurrentKit(() => current.mergeNotesWithHash(callback, k1s, hash))
   if (HEX64.test(hash.trim())) {
     const body = await mutateToHashes(callback, k1s, {h: hash})
     const signature = outputCertificate(body, 'c', 'sig')
@@ -615,6 +726,14 @@ export const mergeNotesWithHash = async (
 // or paid. An invoice with a plain description, as moneyer and lnurl-mint
 // issue for a mint quote, commits to nothing and passes.
 const quote = async (payRequest: QuotedPayRequest, amountMsat: number, outputHash: string | undefined) => {
+  if (typeof payRequest !== 'string' && payRequest.protocol === 'post-swap') {
+    const result = await withCurrentKit(() => current.requestInvoice(payRequest, amountMsat, outputHash))
+    if (outputHash !== undefined && (result.creditMsat === undefined || result.creditMsat < 1000 ||
+      result.creditMsat < current.applyMintFee(amountMsat, payRequest.mintFee ?? null))) {
+      throw new ProtocolError('The mint did not quote a valid note credit.')
+    }
+    return result
+  }
   const {callback, metadata} = typeof payRequest === 'string' ? {callback: payRequest, metadata: undefined} : payRequest
   const asked = (url: string) => (metadata === undefined ? url : {callback: url, metadata})
   if (outputHash === undefined || !HEX64.test(outputHash.trim())) return kit.requestInvoice(asked(callback), amountMsat, outputHash)
@@ -625,13 +744,13 @@ const quote = async (payRequest: QuotedPayRequest, amountMsat: number, outputHas
 
 // A payRequest's callback, or the callback with the metadata its invoices
 // must commit to.
-export type QuotedPayRequest = string | {callback: string; metadata?: string}
+export type QuotedPayRequest = string | {callback: string; metadata?: string; protocol?: 'post-swap'; mintFee?: kit.MintFee}
 
 export const requestInvoice = async (
   payRequest: QuotedPayRequest,
   amountMsat: number,
   options: LnurlcashOptions | string = {}
-) => {
+): Promise<Awaited<ReturnType<typeof kit.requestInvoice>> & {creditMsat?: number}> => {
   if (typeof options === 'string') {
     configure()
     return quote(payRequest, amountMsat, options)

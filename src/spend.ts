@@ -19,6 +19,7 @@ import {
   type AddressProofAction,
   type Cw1
 } from '@lnurlcash/kit'
+import {verifyNoteSignatureForKey as verifyTimedNoteSignature} from '@lnurlcash/kit-next'
 
 // LUD-25 notes and their spends, from the wallet's side.
 //
@@ -252,8 +253,9 @@ export const verifyNoteCertificate = (
   mintPubkey: string
 ): boolean => {
   const value = certificate.trim()
+  const id = noteIdOf(k1)
+  if (id !== null && verifyTimedNoteSignature(id, spendDomainOf(domain), amountMsat, value, mintPubkey) !== null) return true
   if (isCs1WithAmount(value)) {
-    const id = noteIdOf(k1)
     return id !== null && verifyNoteSignatureForKey(id, spendDomainOf(domain), amountMsat, value, mintPubkey)
   }
   const signature = legacyCertificateBytes(value)

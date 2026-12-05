@@ -2,6 +2,7 @@
 // reference wallet package; deterministic recovery, payment requests and
 // per-wallet transport configuration remain application policy here.
 import {decodeCs1WithAmount, isCk1, isPreimage, noteK1, resolveLnurlInput} from '@lnurlcash/kit'
+import {decodeCs1WithAmount as decodeTimedCertificate} from '@lnurlcash/kit-next'
 import {isCw1} from './spend.ts'
 export * from '@lnurlcash/kit'
 // Every note is a taproot output key (LUD-25's unified verification), and
@@ -65,7 +66,7 @@ export const noteDeclaredAmount = (url: string): number | null => {
       return Number.isFinite(n) ? n : null
     }
     const certificate = noteSignature(url)
-    return certificate ? decodeCs1WithAmount(certificate)?.amountMsat ?? null : null
+    return certificate ? (decodeTimedCertificate(certificate) ?? decodeCs1WithAmount(certificate))?.amountMsat ?? null : null
   } catch {
     return null
   }
@@ -96,6 +97,7 @@ export {
   fetchNoteInfoByHash,
   fetchNoteInfoByPubkey,
   fetchInvoiceVerification,
+  fetchMeltState,
   probeBurnedNote,
   meltNote,
   rotateNoteWithHash,
