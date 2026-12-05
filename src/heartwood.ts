@@ -231,12 +231,13 @@ export class HeartwoodClient {
 
   // LUD-26 share `share` of the device at a mint, watch-only: the cx1 (chain
   // code and P) a mint pays a name to, derived from the identity this link
-  // serves as, and that identity as `pubkey`. No hold; it spends nothing.
+  // serves as, and that identity as `pubkey`. It spends nothing, but the
+  // device can ask for identity approval the first time this wallet uses it.
   // The device keeps no counter: which share a name is on is this wallet's
   // to remember. Firmware from before shares ignores `share` and answers
   // with its whole branch, which is caught here.
   async cashShare(host: string, share: number): Promise<{share: number; cx1: string; pubkey: string}> {
-    const res = await this.note<{share?: number; cx1?: string; pubkey?: string}>('heartwood_note_address', {host, share})
+    const res = await this.note<{share?: number; cx1?: string; pubkey?: string}>('heartwood_note_address', {host, share}, true)
     if (res.share !== share || typeof res.cx1 !== 'string' || !decodeCx1(res.cx1) || typeof res.pubkey !== 'string') {
       throw new HeartwoodError(OLD_FIRMWARE)
     }
@@ -248,7 +249,7 @@ export class HeartwoodClient {
   // or `superseded` (m/139'/1'/d1..d4, before it). Only to move a name off
   // it and to find what it was paid; nothing new is registered to one.
   async cashBranch(host: string, branch: DeviceBranchKind): Promise<{cx1: string; pubkey: string}> {
-    const res = await this.note<{branch?: string; cx1?: string; pubkey?: string}>('heartwood_note_address', {host, branch})
+    const res = await this.note<{branch?: string; cx1?: string; pubkey?: string}>('heartwood_note_address', {host, branch}, true)
     if (res.branch !== branch || typeof res.cx1 !== 'string' || !decodeLegacyCx1(res.cx1) || typeof res.pubkey !== 'string') {
       throw new HeartwoodError(OLD_FIRMWARE)
     }
@@ -258,7 +259,7 @@ export class HeartwoodClient {
   // The firmware from before shares: its whole branch at a mint, which it
   // hands out for any request. Read only to find what was paid to it.
   async wholeBranch(host: string): Promise<{cx1: string; pubkey: string}> {
-    const res = await this.note<{cx1: string; pubkey: string}>('heartwood_note_address', {host})
+    const res = await this.note<{cx1: string; pubkey: string}>('heartwood_note_address', {host}, true)
     return {cx1: res.cx1, pubkey: res.pubkey}
   }
 
@@ -307,7 +308,7 @@ export class HeartwoodClient {
 
   // Have the device keep a note a scan found on one of its keys. It derives
   // the key itself and refuses one that is not at `p`; nothing secret
-  // crosses to this machine. No hold, as for an import.
+  // crosses to this machine. A new wallet pairing may need identity approval.
   //
   // `share` is the LUD-26 share the key was found on, tried first; the
   // device also looks on its other shares and on the whole branches from
@@ -331,7 +332,7 @@ export class HeartwoodClient {
       ...(claim.share !== undefined ? {share: claim.share} : {}),
       ...(claim.purpose !== undefined ? {purpose: claim.purpose} : {}),
       ...(claim.c ? {c: claim.c} : {})
-    })
+    }, true)
     return {id: res.id, created: res.created}
   }
 
