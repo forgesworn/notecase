@@ -3229,15 +3229,17 @@ export class Wallet {
         await this.recordName(address, share.encoded)
         return {address, toKeys: true}
       } catch (err) {
-        // A cx1 is on file already: move it, as any LUD-26 mint does.
-        if (!/already registered/i.test(reasonOf(err))) throw err
+        // A name registered directly with LUD-26 has no NIP-98 owner.
+        // The PUT below proves ownership with the share already on file.
+        if (!/already registered|^that name is taken\.?$/i.test(reasonOf(err))) throw err
       }
     }
 
     const server = this.addressServer(entry)
+    const {protocol} = await fetchPayRequest(entry.payUrl, this.opts)
     const {result: moved} = await this.withKeyOnFile(entry.host, address, async onFile => {
       const {share} = await this.withFreshShare(entry.host, share =>
-        updateAddress(server, name, onFile.key, share.cx1, share.key, {...this.opts, ...(entry.protocol ? {protocol: entry.protocol} : {})})
+        updateAddress(server, name, onFile.key, share.cx1, share.key, {...this.opts, ...(protocol ? {protocol} : {})})
       )
       return share
     })
@@ -3257,8 +3259,9 @@ export class Wallet {
     const {name, entry, address} = this.nameTarget(options, 'This wallet has no lightning address recorded.')
     await this.ensureNostrIdentity()
     const server = this.addressServer(entry)
+    const {protocol} = await fetchPayRequest(entry.payUrl, this.opts)
     await this.withKeyOnFile(entry.host, address, onFile =>
-      unregisterAddress(server, name, onFile.key, {...this.opts, ...(entry.protocol ? {protocol: entry.protocol} : {})})
+      unregisterAddress(server, name, onFile.key, {...this.opts, ...(protocol ? {protocol} : {})})
     )
     if (this.data.settings.nameKeys) delete this.data.settings.nameKeys[address]
     this.dropHeldName(address)

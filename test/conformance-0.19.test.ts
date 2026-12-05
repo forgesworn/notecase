@@ -8,6 +8,25 @@ import {freshK1, makeWallet} from './helpers.ts'
 let mint: MockMint | undefined
 afterEach(async () => { await mint?.close() })
 
+it('moves and unregisters an address after a mint upgrade with a pre-upgrade wallet entry', async () => {
+  mint = await createMockMint({addressFeeMsat: 0})
+  let moneyerNames = false
+  const {wallet, data} = makeWallet({fetch: async (input, init) => {
+    if (moneyerNames && new URL(String(input)).pathname === '/names' && init?.method === 'POST') {
+      const signed = new Headers(init.headers).has('authorization')
+      const reason = signed ? 'That name is taken.' : 'Missing NIP-98 Authorization header.'
+      return Response.json({status: 'ERROR', reason}, {status: signed ? 409 : 401})
+    }
+    return fetch(input, init)
+  }})
+  await wallet.addMint(`mint@${new URL(mint.url).host}`)
+  const {address} = await wallet.registerName({name: 'alice'})
+  delete data.mints[0]!.protocol
+  moneyerNames = true
+  await expect(wallet.payNameToKeys()).resolves.toEqual({address, toKeys: true})
+  await expect(wallet.unregisterName()).resolves.toEqual({address})
+})
+
 it('quotes the exact credit before paying and splits that credit free of fees', async () => {
   mint = await createMockMint({baseFeeMsat: 1000, feePpm: 5000})
   const {wallet} = makeWallet()

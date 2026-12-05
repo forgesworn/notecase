@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.32.1 - 2026-12-05
+
+Check the mint's current protocol before moving or removing a Lightning
+address, including when the wallet saved the mint before it was upgraded.
+
 ## 0.32.0 - 2026-12-05
 
 Support mints that implement the LUD-25 and LUD-26 wire format exercised
