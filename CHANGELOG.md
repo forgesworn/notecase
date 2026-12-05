@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.32.2 - 2026-12-05
+
+Use tagged LUD-26 address proofs with compatible Heartwood firmware at mints
+using the conformance 0.19.0 protocol. Keep using the older digest on legacy
+mints and Moneyer's NIP-98 `/names` route.
+
 ## 0.32.1 - 2026-12-05
 
 Check the mint's current protocol before moving or removing a Lightning
