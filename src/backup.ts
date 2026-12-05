@@ -1,5 +1,6 @@
 import {bytesToHex, randomBytes, utf8ToBytes} from '@noble/hashes/utils.js'
 import {isCk1, isCs1WithAmount, isCw1} from './lnurlcash.js'
+import {isCs1WithAmount as isTimedCertificate} from '@lnurlcash/kit-next'
 import {sealWallet, unsealWallet} from './cryptobox.ts'
 import {migrateNoteIds} from './noteids.ts'
 import {MAX_HEARTWOOD_INVENTORY} from './types.ts'
@@ -39,7 +40,7 @@ const STORED_LEGACY_CK1 = new RegExp(`^ck1${BECH32_DATA}{110}$`)
 const STORED_LEGACY_CS1 = new RegExp(`^cs1${BECH32_DATA}{110}$`)
 const isStoredK1 = (k1: string): boolean => HEX64.test(k1) || isCk1(k1) || isCw1(k1) || STORED_LEGACY_CK1.test(k1)
 const isStoredCertificate = (value: string): boolean =>
-  HEX.test(value) || isCs1WithAmount(value) || STORED_LEGACY_CS1.test(value)
+  HEX.test(value) || isTimedCertificate(value) || isCs1WithAmount(value) || STORED_LEGACY_CS1.test(value)
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)

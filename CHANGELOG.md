@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+Support mints that implement the LUD-25 and LUD-26 wire format exercised
+by `lnurlcash-conformance` 0.19.0. Persist exact mint quotes, replay staged
+POST swaps, and check opaque melt verification before releasing a reserved
+note. Older mint protocols and stored certificates remain readable.
+
 ## 0.31.0 - 2026-11-06
 
 A mint quote is checked against the metadata its mint showed (G18).

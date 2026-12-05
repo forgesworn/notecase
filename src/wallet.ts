@@ -10,6 +10,7 @@ import {
   applyMintFee,
   bearerNoteIdOfHash,
   checkSpendOffline,
+  cp1FromCk1,
   mintFeeBand,
   buildNoteUrl,
   defaultRandomSecret,
@@ -57,6 +58,7 @@ import {
   cashNodeToHex,
   cashSecretSource,
   fetchInvoiceVerification,
+  fetchMeltState,
   fetchNoteInfo,
   decodePaymentRequest,
   encodePaymentRequest,
@@ -94,6 +96,7 @@ import {
   type MintFee
 } from './lnurlcash.js'
 import {HDKey} from '@scure/bip32'
+import {decodeCs1WithAmount as decodeSwapCertificate} from '@lnurlcash/kit-next'
 import {bytesToHex, hexToBytes, randomBytes} from '@noble/hashes/utils.js'
 import {schnorr} from '@noble/curves/secp256k1.js'
 import {tryDecodeBolt11} from 'farrier-kit/bolt11'
@@ -437,6 +440,7 @@ export class Wallet {
       baseUrl: fromLud17(pay.withdrawLink),
       ...(label ? {label} : {}),
       ...(pay.mintFee ? {mintFee: pay.mintFee} : {}),
+      ...(pay.protocol ? {protocol: pay.protocol} : {}),
       addedAt: now()
     }
     const existing = this.data.mints.findIndex(mint => mint.host === host)
@@ -609,6 +613,18 @@ export class Wallet {
       if (verifyNoteCertificate(k1, host, amountMsat, signature, retired)) return {valid: true, historic: true}
     }
     return {valid: false, historic: false}
+  }
+
+  private readSwapCredit(note: NoteRecord, certificate: unknown, expectedMsat?: number) {
+    if (typeof certificate !== 'string') throw new AmbiguousMintError('The mint omitted a swap certificate.')
+    const credit = decodeSwapCertificate(certificate)
+    if (!credit || (expectedMsat !== undefined && credit.amountMsat !== expectedMsat) ||
+      (this.data.pubkeyPins[note.mintHost] && !this.verifyAgainstKnownKeys(
+        note.mintHost, note.k1, credit.amountMsat, certificate
+      ).valid)) {
+      throw new AmbiguousMintError('The mint returned an invalid swap certificate.')
+    }
+    return {certificate, amountMsat: credit.amountMsat}
   }
 
   // The mint's own discovery document, for the fields the client library
@@ -1671,10 +1687,21 @@ export class Wallet {
     // fetched a payRequest from has an unknown fee: price fee-free and
     // correct against the mint's authoritative answer afterwards.
     const entry = this.data.mints.find(mint => mint.host === template.mintHost)
-    const feeKnown = entry !== undefined
-    const baseFeeMsat = entry?.mintFee?.baseFeeMsat ?? 0
+    let protocol = template.protocol ?? entry?.protocol
+    if (!protocol) {
+      try {
+        const info = await fetchNoteInfo(buildNoteUrl(template.baseUrl, template.k1), this.opts)
+        protocol = info.protocol
+        if (entry && protocol) entry.protocol = protocol
+      } catch {
+        // The legacy path still uses its original callback and only accepts a confirmed response.
+      }
+    }
+    const mutationOptions = {...this.opts, ...(protocol ? {protocol} : {})}
+    const feeKnown = protocol !== undefined || entry !== undefined
+    const baseFeeMsat = protocol ? 0 : entry?.mintFee?.baseFeeMsat ?? 0
     const changeMsat = plan.kind === 'split' ? totalMsat - plan.amountMsat - baseFeeMsat : 0
-    if (plan.kind === 'split' && feeKnown && changeMsat < 1) {
+    if (plan.kind === 'split' && feeKnown && changeMsat < (protocol ? 1000 : 1)) {
       throw new InsufficientFundsError(
         `That split leaves no change once the mint's ${baseFeeMsat} msat split fee is paid.`
       )
@@ -1748,6 +1775,10 @@ export class Wallet {
       this.data.cashCounters ??= {}
       this.data.cashCounters[host] = bearerNext
     }
+    if (protocol) for (const note of staged) {
+      note.protocol = protocol
+      note.swapProtocol = protocol
+    }
     this.data.notes.push(...staged)
     await this.persist()
 
@@ -1764,21 +1795,26 @@ export class Wallet {
           plan.amountMsat,
           refOf(staged[0]!),
           refOf(staged[1]!),
-          this.opts
+          mutationOptions
         )
         signatures = [result.signature, result.changeSignature]
       } else if (plan.kind === 'merge') {
-        const result = await mergeNotesWithHash(template.callback, k1s, refOf(staged[0]!), this.opts)
+        const result = await mergeNotesWithHash(template.callback, k1s, refOf(staged[0]!), mutationOptions)
         signatures = [result.signature]
       } else {
-        const result = await rotateNoteWithHash(template.callback, k1s[0]!, refOf(staged[0]!), this.opts)
+        const result = await rotateNoteWithHash(template.callback, k1s[0]!, refOf(staged[0]!), mutationOptions)
         signatures = [result.signature]
+      }
+      if (protocol === 'post-swap') {
+        for (const [index, note] of staged.entries()) this.readSwapCredit(note, signatures[index], note.amountMsat)
       }
       for (const input of inputs) this.touch(input, 'spent')
       credit()
       staged.forEach((note, index) => {
         const signature = signatures[index]
         if (signature) note.signature = signature
+        delete note.replaces
+        delete note.swapProtocol
         this.touch(note, 'live')
       })
       await this.persist()
@@ -1802,7 +1838,7 @@ export class Wallet {
       }
       return staged
     } catch (err) {
-      // A mutation is a GET, and HTTP stacks retry a GET whose connection
+      // A legacy mutation is a GET, and HTTP stacks retry a GET whose connection
       // was dropped. The retry is byte-identical, and by the time it
       // arrives the input is burned, so a mint that does not recognise a
       // repeat answers "already spent" about a mutation that LANDED. From
@@ -1897,12 +1933,14 @@ export class Wallet {
     if (!spend.ok && !spend.onlineOnly) throw new ProtocolError(`This note cannot be taken: ${spend.reason}.`)
 
     const warnings: string[] = []
-    const info = await fetchNoteInfo(url, this.opts)
     const baseUrl = (() => {
       const parsed = new URL(url)
       return `${parsed.origin}${parsed.pathname}`
     })()
     const mintHost = serverOf(baseUrl)
+    const protocol = this.data.mints.find(entry => entry.host === mintHost)?.protocol ??
+      this.data.notes.find(note => note.mintHost === mintHost && note.protocol)?.protocol
+    const info = await fetchNoteInfo(url, {...this.opts, ...(protocol ? {protocol} : {})})
     // The note's own way home, so a mint this wallet has only ever received
     // notes from can still have its announced rotation checked. Without it
     // the escape hatch is unreachable from the only thing the wallet has.
@@ -1951,6 +1989,7 @@ export class Wallet {
       baseUrl,
       callback: info.callback,
       mintHost,
+      ...(info.protocol ? {protocol: info.protocol} : {}),
       ...(signature ? {signature} : {}),
       state: 'live',
       origin: 'receive',
@@ -2014,8 +2053,7 @@ export class Wallet {
 
       // A split's change must survive the mint's flat fee and stay above
       // zero, so a note is only splittable with that much headroom.
-      const baseFeeMsat = this.data.mints.find(mint => mint.host === host)?.mintFee?.baseFeeMsat ?? 0
-      const minChangeMsat = baseFeeMsat + 1
+      const {baseFeeMsat, minChangeMsat} = this.swapTerms(host)
 
       const splittable = notes
         .filter(note => note.amountMsat >= amountMsat + minChangeMsat)
@@ -2110,14 +2148,14 @@ export class Wallet {
     }
     if (total === amountMsat && chosen.length === 1) return chosen[0]!
 
-    const baseFeeMsat = this.data.mints.find(mint => mint.host === host)?.mintFee?.baseFeeMsat ?? 0
+    const {baseFeeMsat, minChangeMsat} = this.swapTerms(host)
     // An exact-sum merge only lands on the amount when the mint refunds
     // nothing, so with a flat fee the answer is always a split.
     if (baseFeeMsat === 0 && total === amountMsat) {
       const [target] = await this.mutate(chosen, {kind: 'merge'})
       return target!
     }
-    if (total < amountMsat + baseFeeMsat + 1) {
+    if (total < amountMsat + minChangeMsat) {
       throw new InsufficientFundsError(
         `Those notes come to ${total} msat, which leaves no change once the mint's ${baseFeeMsat} msat split fee comes out of it. Choose one more.`
       )
@@ -2297,6 +2335,7 @@ export class Wallet {
   // 500 out of a 500 you were keeping would only churn fees.
   private ladderShape(entry: MintEntry): {
     baseFeeMsat: number
+    minChangeMsat: number
     reserved: Set<string>
     want: number[]
   } {
@@ -2310,19 +2349,26 @@ export class Wallet {
       for (const note of have) reserved.add(note.id)
       for (let short = have.length; short < copies; short++) want.push(target)
     }
-    return {baseFeeMsat: entry.mintFee?.baseFeeMsat ?? 0, reserved, want}
+    return {...this.swapTerms(entry.host), reserved, want}
+  }
+
+  private swapTerms(host: string): {baseFeeMsat: number; minChangeMsat: number} {
+    const entry = this.data.mints.find(mint => mint.host === host)
+    if (entry?.protocol === 'post-swap') return {baseFeeMsat: 0, minChangeMsat: 1000}
+    const baseFeeMsat = entry?.mintFee?.baseFeeMsat ?? 0
+    return {baseFeeMsat, minChangeMsat: baseFeeMsat + 1}
   }
 
   // The largest note that can be cut into `target` and still leave change
   // worth more than nothing once the mint's flat fee comes out of it.
-  private splitSource(host: string, target: number, baseFeeMsat: number, reserved: Set<string>): NoteRecord | undefined {
+  private splitSource(host: string, target: number, minChangeMsat: number, reserved: Set<string>): NoteRecord | undefined {
     return this.liveNotes()
       .filter(
         note =>
           note.mintHost === host &&
           note.callback &&
           !reserved.has(note.id) &&
-          note.amountMsat >= target + baseFeeMsat + 1
+          note.amountMsat >= target + minChangeMsat
       )
       .sort((a, b) => b.amountMsat - a.amountMsat)[0]
   }
@@ -2332,7 +2378,7 @@ export class Wallet {
   // change stays as one note so the next cut comes out of the same pile.
   ladderPlan(mintHost?: string): LadderPlan {
     const entry = this.mintEntry(mintHost)
-    const {baseFeeMsat, reserved, want} = this.ladderShape(entry)
+    const {baseFeeMsat, minChangeMsat, reserved, want} = this.ladderShape(entry)
     // The plan is worked out against a copy of the amounts, so a preview
     // costs nothing and the fee it quotes is the fee the real run takes.
     const pool = this.liveNotes()
@@ -2343,7 +2389,7 @@ export class Wallet {
     for (const target of want) {
       let pick = -1
       for (let index = 0; index < pool.length; index++) {
-        if (pool[index]! < target + baseFeeMsat + 1) continue
+        if (pool[index]! < target + minChangeMsat) continue
         if (pick < 0 || pool[index]! > pool[pick]!) pick = index
       }
       if (pick < 0) {
@@ -2363,10 +2409,10 @@ export class Wallet {
   async prepareOffline(mintHost?: string): Promise<{plan: LadderPlan; made: NoteRecord[]; feeMsat: number}> {
     const plan = this.ladderPlan(mintHost)
     const entry = this.mintEntry(plan.mintHost)
-    const {baseFeeMsat, reserved} = this.ladderShape(entry)
+    const {baseFeeMsat, minChangeMsat, reserved} = this.ladderShape(entry)
     const made: NoteRecord[] = []
     for (const target of plan.cut) {
-      const source = this.splitSource(entry.host, target, baseFeeMsat, reserved)
+      const source = this.splitSource(entry.host, target, minChangeMsat, reserved)
       if (!source) break
       const [note] = await this.mutate([source], {kind: 'split', amountMsat: target})
       // never cut up what was just cut
@@ -3007,9 +3053,11 @@ export class Wallet {
   ): Promise<{address: string; paidMsat: number; toKeys: boolean; feeInvoice?: string; ambiguous?: true}> {
     const address = `${name}@${entry.host}`
     const server = this.addressServer(entry)
-    const feeMsat = await this.addressFeeMsat(entry)
+    const pay = await fetchPayRequest(entry.payUrl, this.opts)
+    const feeMsat = pay.mintFee?.addressFeeMsat ?? 0
+    if (pay.protocol) entry.protocol = pay.protocol
     const {share, result} = await this.withFreshShare(entry.host, share =>
-      registerAddress(server, name, share.cx1, share.key, this.opts)
+      registerAddress(server, name, share.cx1, share.key, {...this.opts, ...(pay.protocol ? {protocol: pay.protocol} : {})})
     )
     if (!result.pr) {
       await this.activateName(address, share.encoded)
@@ -3021,7 +3069,7 @@ export class Wallet {
     // LUD-26: never pay more than the fee the mint advertised, so an
     // invoice over it, or for no stated amount, is handed back unpaid.
     const asked = decodeBolt11AmountMsat(result.pr)
-    if (asked === null || asked > feeMsat) {
+    if (pay.protocol || asked === null || asked > feeMsat) {
       return {address, paidMsat: 0, toKeys: true, feeInvoice: result.pr}
     }
     let ambiguous: boolean
@@ -3189,7 +3237,7 @@ export class Wallet {
     const server = this.addressServer(entry)
     const {result: moved} = await this.withKeyOnFile(entry.host, address, async onFile => {
       const {share} = await this.withFreshShare(entry.host, share =>
-        updateAddress(server, name, onFile.key, share.cx1, share.key, this.opts)
+        updateAddress(server, name, onFile.key, share.cx1, share.key, {...this.opts, ...(entry.protocol ? {protocol: entry.protocol} : {})})
       )
       return share
     })
@@ -3209,7 +3257,9 @@ export class Wallet {
     const {name, entry, address} = this.nameTarget(options, 'This wallet has no lightning address recorded.')
     await this.ensureNostrIdentity()
     const server = this.addressServer(entry)
-    await this.withKeyOnFile(entry.host, address, onFile => unregisterAddress(server, name, onFile.key, this.opts))
+    await this.withKeyOnFile(entry.host, address, onFile =>
+      unregisterAddress(server, name, onFile.key, {...this.opts, ...(entry.protocol ? {protocol: entry.protocol} : {})})
+    )
     if (this.data.settings.nameKeys) delete this.data.settings.nameKeys[address]
     this.dropHeldName(address)
     if (this.data.settings.lightningAddress === address) {
@@ -3260,6 +3310,7 @@ export class Wallet {
       }
     }
     if (!own(payUrl) || !own(payee.callback)) return null
+    if (payee.protocol) entry.protocol = payee.protocol
     if (amountMsat < payee.minSendable || amountMsat > payee.maxSendable) return null
     const held = this.data.notes
       .filter(note => note.state === 'live' && note.mintHost === entry.host)
@@ -3398,6 +3449,7 @@ export class Wallet {
       }
       used = true
       quiet = 0
+      if (info.maxWithdrawable === 0) continue
       const id = noteId(ck1)
       if (this.data.notes.some(note => note.id === id && note.state !== 'spent' && note.state !== 'sent')) continue
       const url = new URL(buildNoteUrl(baseUrl, ck1, info.maxWithdrawable))
@@ -4001,7 +4053,7 @@ export class Wallet {
         }
         used = true
         quiet = 0
-        if (held.has(cp1)) continue
+        if (info.maxWithdrawable === 0 || held.has(cp1)) continue
         let kept: {id: string}
         try {
           kept = await client.claimKeyNote({
@@ -4376,7 +4428,13 @@ export class Wallet {
     const baseUrl = fromLud17(pay.withdrawLink)
     // with the metadata, so an invoice committing to other text is refused
     // before anyone sees it (LUD-06)
-    const quoted = typeof pay.metadata === 'string' ? {callback: pay.callback, metadata: pay.metadata} : pay.callback
+    if (pay.protocol) entry.protocol = pay.protocol
+    const quoted: QuotedPayRequest = {
+      callback: pay.callback,
+      ...(typeof pay.metadata === 'string' ? {metadata: pay.metadata} : {}),
+      ...(pay.protocol ? {protocol: pay.protocol} : {}),
+      ...(pay.mintFee ? {mintFee: pay.mintFee} : {})
+    }
     const {named, invoice} = await this.quoteNamed(entry.host, baseUrl, quoted, grossMsat)
     const namedK1 = named.k1
     const namedIndex = named.index
@@ -4400,8 +4458,8 @@ export class Wallet {
       ...(named.chain ? {namedChain: named.chain} : {}),
       ...(invoice.verify ? {verifyUrl: invoice.verify} : {}),
       grossMsat,
-      expectedNetMsat: fee ? mintFeeBand(grossMsat, fee).maxNetMsat : grossMsat,
-      minNetMsat: fee ? mintFeeBand(grossMsat, fee).minNetMsat : grossMsat,
+      expectedNetMsat: invoice.creditMsat ?? (fee ? mintFeeBand(grossMsat, fee).maxNetMsat : grossMsat),
+      minNetMsat: invoice.creditMsat ?? (fee ? mintFeeBand(grossMsat, fee).minNetMsat : grossMsat),
       state: 'awaiting',
       createdAt: now(),
       updatedAt: now()
@@ -4491,7 +4549,7 @@ export class Wallet {
         } catch (err) {
           // Not minted yet is the expected answer until it settles.
           // Anything else is the mint failing, not the invoice pending.
-          if (!(err instanceof NoteUnknownError)) throw err
+          if (!(err instanceof NoteUnknownError || err instanceof PendingNoteError)) throw err
         }
       } else {
         const verification = await fetchInvoiceVerification(pending.verifyUrl!, this.opts)
@@ -4640,10 +4698,19 @@ export class Wallet {
     const note = options.noteIds?.length
       ? await this.prepareExactFrom(amountMsat, options.noteIds)
       : await this.prepareExact(amountMsat, mintHost)
+    let protocol = note.protocol ?? this.data.mints.find(entry => entry.host === note.mintHost)?.protocol
+    if (!protocol) {
+      try {
+        protocol = (await fetchNoteInfo(buildNoteUrl(note.baseUrl, note.k1), this.opts)).protocol
+      } catch {
+        // The request can still proceed through the recorded melt callback.
+      }
+    }
     const melt: MeltRecord = {
       paymentHash: decoded.paymentHashHex,
       noteId: note.id,
       pr,
+      ...(protocol ? {protocol} : {}),
       amountMsat,
       target,
       state: 'in-flight',
@@ -4663,7 +4730,7 @@ export class Wallet {
         melt.updatedAt = now()
         await this.persist()
       }
-      return {melt, ambiguous: false}
+      return {melt, ambiguous: protocol === 'post-swap' && !result.verify}
     } catch (err) {
       if (err instanceof PendingNoteError) return {melt, ambiguous: true}
       if (err instanceof AmbiguousMintError) return {melt, ambiguous: true}
@@ -4760,11 +4827,21 @@ export class Wallet {
 
     // Mint invoices we were waiting on.
     for (const pending of [...this.data.pendingMints]) {
-      if (pending.state !== 'awaiting' || !pending.verifyUrl) continue
+      if (pending.state !== 'awaiting' || (!pending.verifyUrl && !pending.namedK1)) continue
       try {
-        const verification = await fetchInvoiceVerification(pending.verifyUrl, this.opts)
-        if (verification.settled && verification.preimage) {
-          const result = await this.claimMint(pending, verification.preimage)
+        let result: ReceiveResult | undefined
+        if (pending.namedK1) {
+          try {
+            await fetchNoteInfo(buildNoteUrl(pending.baseUrl, pending.namedK1), this.opts)
+            result = await this.claimMint(pending)
+          } catch (err) {
+            if (!(err instanceof NoteUnknownError || err instanceof PendingNoteError)) throw err
+          }
+        } else {
+          const verification = await fetchInvoiceVerification(pending.verifyUrl!, this.opts)
+          if (verification.settled && verification.preimage) result = await this.claimMint(pending, verification.preimage)
+        }
+        if (result) {
           events.push({kind: 'mint-claimed', detail: `${result.note.amountMsat} msat from ${pending.mintHost}`})
           continue
         }
@@ -4779,31 +4856,20 @@ export class Wallet {
       }
     }
 
-    // Claims that persisted their preimage but crashed (or failed) before
-    // the receive landed. The preimage is the note's k1, so the invoice's
-    // payment hash is the note's h, and the note is filed under the Q that h
-    // names: a note under that id - in any state - means the claim already
-    // landed and the held preimage can simply be dropped. Otherwise the
-    // receive is re-driven from the persisted record.
+    // Retry claims that were persisted before receiving the note. A note
+    // under the original commitment means the receive already landed.
     for (const pending of [...this.data.pendingMints]) {
-      if (pending.state !== 'claimed' || !pending.preimageHex) continue
-      const claimedId = bearerNoteIdOfHash(pending.id)
+      if (pending.state !== 'claimed' || (!pending.namedK1 && !pending.preimageHex)) continue
+      const claimedId = pending.namedK1 ? noteId(pending.namedK1) : bearerNoteIdOfHash(pending.id)
       if (this.data.notes.some(note => note.id === claimedId)) {
-        delete pending.preimageHex
-        pending.updatedAt = now()
+        if (pending.preimageHex) {
+          delete pending.preimageHex
+          pending.updatedAt = now()
+        }
         continue
       }
       try {
-        const reFloor = pending.minNetMsat ?? pending.expectedNetMsat
-        const result = await this.receive(
-          buildNoteUrl(
-            pending.baseUrl,
-            pending.preimageHex,
-            reFloor === pending.expectedNetMsat ? pending.expectedNetMsat : undefined
-          )
-        )
-        delete pending.preimageHex
-        pending.updatedAt = now()
+        const result = await this.claimMint(pending, pending.preimageHex)
         events.push({kind: 'mint-claimed', detail: `${result.note.amountMsat} msat from ${pending.mintHost}`})
       } catch (err) {
         if (err instanceof WalletUsageError && err.message === 'This note is already in the wallet.') {
@@ -4812,7 +4878,7 @@ export class Wallet {
           pending.updatedAt = now()
           continue
         }
-        // the preimage stays persisted; the next reconcile tries again
+        // The request's note secret stays persisted until the next retry.
         events.push({
           kind: 'mint-claim-retry',
           detail: `${pending.mintHost} has not confirmed a paid mint yet - will try again`
@@ -4833,6 +4899,49 @@ export class Wallet {
       const inputIds = key.split(',')
       const input = this.noteById(inputIds[0]!)
       if (!input) continue
+      let protocol = staged[0]?.swapProtocol ?? input.protocol
+      if (!protocol) {
+        try {
+          const commitment = encodeCp1(hexToBytes(input.id))
+          protocol = (await fetchNoteInfoByPubkey(input.baseUrl, commitment, this.opts)).protocol
+        } catch {
+          // Legacy mints may only implement a spend lookup.
+        }
+      }
+      if (protocol === 'post-swap') {
+        const inputs = inputIds.map(id => this.noteById(id))
+        if (inputs.some(note => !note)) continue
+        const k1s = inputs.map(note => note!.k1)
+        const outputs = staged.map(note => cp1FromCk1(note.k1) ?? hashK1(note.k1))
+        const options = {...this.opts, protocol: 'post-swap' as const}
+        try {
+          const signatures = outputs.length === 2
+            ? await splitNoteWithHash(input.callback, k1s, staged[0]!.amountMsat, outputs[0]!, outputs[1]!, options)
+            : await mergeNotesWithHash(input.callback, k1s, outputs[0]!, options)
+          const certificates = [signatures.signature, 'changeSignature' in signatures ? signatures.changeSignature : undefined]
+          const credits = staged.map((output, index) => this.readSwapCredit(
+            output, certificates[index], output.swapProtocol ? output.amountMsat : undefined
+          ))
+          for (const note of inputs) this.touch(note!, 'spent')
+          for (const [index, output] of staged.entries()) {
+            const credit = credits[index]!
+            output.signature = credit.certificate
+            output.amountMsat = credit.amountMsat
+            output.protocol = protocol
+            if ((output.scheme === 'wallet' || output.scheme === 'change') && output.index !== undefined) {
+              this.creditChainIndex(output.mintHost, output.scheme, output.index)
+            }
+            delete output.replaces
+            delete output.swapProtocol
+            this.touch(output, 'live')
+            events.push({kind: 'output-recovered', detail: `${output.amountMsat} msat at ${output.mintHost}`})
+          }
+          await this.persist()
+          continue
+        } catch (err) {
+          if (!(err instanceof NoteSpentError || err instanceof NoteUnknownError)) continue
+        }
+      }
       const probe = await probeBurnedNote(buildNoteUrl(input.baseUrl, input.k1), this.opts)
       if (probe === 'live') {
         // The mutation never landed. Inputs stand; the staged secrets
@@ -4852,6 +4961,9 @@ export class Wallet {
           try {
             const info = await fetchNoteInfo(buildNoteUrl(output.baseUrl, output.k1), this.opts)
             output.amountMsat = info.maxWithdrawable
+            if (info.c) output.signature = info.c
+            delete output.replaces
+            delete output.swapProtocol
             this.touch(output, 'live')
             if ((output.scheme === 'wallet' || output.scheme === 'change') && output.index !== undefined) {
               this.creditChainIndex(output.mintHost, output.scheme, output.index)
@@ -4877,6 +4989,34 @@ export class Wallet {
       if (melt.state !== 'in-flight') continue
       const note = this.noteById(melt.noteId)
       if (!note) continue
+      if (melt.protocol === 'post-swap') {
+        try {
+          if (!melt.verifyUrl) {
+            const retry = await meltNote(note.callback, note.k1, melt.pr, this.opts)
+            if (!retry.verify) continue
+            melt.verifyUrl = retry.verify
+            await this.persist()
+          }
+          const state = await fetchMeltState(melt.verifyUrl, melt.pr, this.opts)
+          if (state.state === 'inFlight') continue
+          if (state.state === 'settled') {
+            if (!state.preimage) continue
+            this.touch(note, 'spent')
+            melt.state = 'settled'
+            melt.proofPreimage = state.preimage
+            events.push({kind: 'melt-settled', detail: `${melt.amountMsat} msat to ${melt.target}`})
+          } else {
+            await fetchNoteInfo(buildNoteUrl(note.baseUrl, note.k1), {...this.opts, protocol: melt.protocol})
+            this.touch(note, 'live')
+            melt.state = 'returned'
+            events.push({kind: 'melt-returned', detail: `${melt.amountMsat} msat back from ${melt.target}`})
+          }
+          melt.updatedAt = now()
+        } catch {
+          // Retain the reservation when settlement or restoration is unconfirmed.
+        }
+        continue
+      }
       if (melt.verifyUrl) {
         try {
           const verification = await fetchInvoiceVerification(melt.verifyUrl, this.opts)
@@ -5180,7 +5320,7 @@ export class Wallet {
         quiet = 0
         asked += 1
         this.creditChainIndex(host, chain, index)
-        found.push(this.recoveredChainNote(host, baseUrl, chain, index, note.ck1, info))
+        found.push(this.recoveredChainNote(host, baseUrl, chain, index, note.ck1, info.maxWithdrawable === 0 ? null : info))
       }
     }
     return {found, answered}

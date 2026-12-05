@@ -214,7 +214,10 @@ describe('a cw1 in hand', () => {
     const {wallet} = walletAt(mint)
     const {note} = await wallet.receive(`https://mint.example/w?k1=${cw1}`)
     expect(note.amountMsat).toBe(21_000)
-    expect(mint.seen.find(url => url.pathname === '/w')!.searchParams.get('k1')).toBe(cw1)
+    const lookups = mint.seen.filter(url => url.pathname === '/w')
+    expect(lookups[0]?.searchParams.has('p')).toBe(true)
+    expect(lookups[0]?.searchParams.has('k1')).toBe(false)
+    expect(lookups.at(-1)?.searchParams.get('k1')).toBe(cw1)
     expect(mint.seen.find(url => url.pathname === '/cb')!.searchParams.getAll('k1')).toEqual([cw1])
   })
 

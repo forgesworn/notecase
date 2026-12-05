@@ -39,6 +39,7 @@ export type NoteRecord = {
   baseUrl: string
   callback: string
   mintHost: string
+  protocol?: 'post-swap'
   signature?: string
   state: NoteState
   origin: NoteOrigin
@@ -46,6 +47,8 @@ export type NoteRecord = {
   // created this consumed. reconcile() groups by this to learn the fate of
   // the whole mutation from one probe.
   replaces?: string[]
+  // Persisted with a staged swap so reconciliation can resend the same POST.
+  swapProtocol?: 'post-swap'
   // Which derived secret this note's k1 is: the index under its mint's
   // host in the seed's ladder. A note without one predates the seed (or
   // came from somewhere else) and restore cannot find it again.
@@ -132,6 +135,7 @@ export type MeltRecord = {
   noteId: string
   pr: string
   verifyUrl?: string
+  protocol?: 'post-swap'
   amountMsat: number
   // where the money went: 'invoice', a Lightning Address, or 'nwc'
   target: string
@@ -153,6 +157,7 @@ export type MintEntry = {
   // LUD-25 (base fee out of a split's change, (n-1) refunds on a merge)
   // without a round trip. Refreshed whenever the payRequest is fetched.
   mintFee?: {baseFeeMsat: number; feePpm: number}
+  protocol?: 'post-swap'
   // The offline cash drawer: the denominations, in SATS, this wallet tries
   // to keep at this mint, and how many of each. A wallet holding one large
   // note cannot pay a small amount offline, because a split needs the
