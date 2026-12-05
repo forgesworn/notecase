@@ -1,6 +1,6 @@
 import {createServer} from 'node:net'
 import {schnorr} from '@noble/curves/secp256k1.js'
-import {afterEach, describe, expect, it} from 'vitest'
+import {afterEach, describe, expect, it, vi} from 'vitest'
 import {finalizeEvent, generateSecretKey, getPublicKey, matchFilter, nip19, type Event, type Filter} from 'nostr-tools'
 import {nip44} from 'nostr-tools'
 import {createFakeBackend, createMoneyer, type FakeBackend, type Moneyer} from '@forgesworn/moneyer'
@@ -33,7 +33,7 @@ import {
   shareCx1
 } from '../src/lnurlcash.js'
 import {HDKey} from '@scure/bip32'
-import {NIP46_KIND, type DeviceNote} from '../src/heartwood.ts'
+import {HeartwoodClient, NIP46_KIND, type DeviceNote} from '../src/heartwood.ts'
 import type {NostrTransport} from '../src/nostr.ts'
 import {legacyEcdsaCk1, makeWallet} from './helpers.ts'
 
@@ -49,7 +49,7 @@ const NOSTR_SEED_LABEL = 'LNURLcash/nostr-seed'
 
 type Held = DeviceNote & {key: Uint8Array}
 
-const fakeHeartwood = (relay: string) => {
+const fakeHeartwood = (relay: string, shareReplyDelayMs = 0) => {
   const secret = generateSecretKey()
   const pubkey = getPublicKey(secret)
   const root = () => deriveCashRoot(hmac(sha256, secret, utf8ToBytes(NOSTR_SEED_LABEL)))
@@ -268,8 +268,12 @@ const fakeHeartwood = (relay: string) => {
         } else {
           body = noteCmd(req.method, (req.params[0] ?? {}) as Record<string, unknown>)
         }
-        const reply = answer(event.pubkey, req.id, body)
-        for (const sub of [...subs]) if (matchFilter(sub.filter, reply)) sub.onEvent(reply)
+        const deliver = () => {
+          const reply = answer(event.pubkey, req.id, body)
+          for (const sub of [...subs]) if (matchFilter(sub.filter, reply)) sub.onEvent(reply)
+        }
+        if (req.method === 'heartwood_note_address' && shareReplyDelayMs > 0) setTimeout(deliver, shareReplyDelayMs)
+        else deliver()
       }
       return {ok: relays, failed: []}
     },
@@ -300,6 +304,26 @@ const fakeHeartwood = (relay: string) => {
     uri: `bunker://${pubkey}?relay=${encodeURIComponent(relay)}&secret=pairing`
   }
 }
+
+it('receives a share when first-time signer approval takes longer than 15 seconds', async () => {
+  vi.useFakeTimers()
+  try {
+    const host = 'mint.example'
+    const device = fakeHeartwood('wss://relay.example', 20_000)
+    const {wallet} = makeWallet()
+    const link = await wallet.linkHeartwood(device.transport, device.uri)
+    const client = new HeartwoodClient(device.transport, link)
+    const result = Promise.allSettled([client.cashShare(host, 0)])
+
+    await vi.advanceTimersByTimeAsync(21_000)
+
+    expect(await result).toEqual([
+      {status: 'fulfilled', value: {share: 0, cx1: device.shareCx1Of(host, 0), pubkey: device.pubkey}}
+    ])
+  } finally {
+    vi.useRealTimers()
+  }
+})
 
 // The mint's own relay, which its wraps go to.
 const memoryRelay = () => {
