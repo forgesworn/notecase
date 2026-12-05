@@ -6,7 +6,7 @@ import {
   PendingNoteError,
   ProtocolError,
   ServiceRejectedError,
-  addressProofDigest,
+  addressProofDigest as legacyAddressProofDigest,
   applyMintFee,
   bearerNoteIdOfHash,
   checkSpendOffline,
@@ -96,7 +96,7 @@ import {
   type MintFee
 } from './lnurlcash.js'
 import {HDKey} from '@scure/bip32'
-import {decodeCs1WithAmount as decodeSwapCertificate} from '@lnurlcash/kit-next'
+import {addressProofDigest as taggedAddressProofDigest, decodeCs1WithAmount as decodeSwapCertificate} from '@lnurlcash/kit-next'
 import {bytesToHex, hexToBytes, randomBytes} from '@noble/hashes/utils.js'
 import {schnorr} from '@noble/curves/secp256k1.js'
 import {tryDecodeBolt11} from 'farrier-kit/bolt11'
@@ -138,7 +138,7 @@ import {
   type NostrIdentity,
   type NostrTransport
 } from './nostr.ts'
-import {DEVICE_BRANCHES, HeartwoodClient, HeartwoodError, OLD_FIRMWARE, newHeartwoodLink, type DeviceNote, type HeartwoodLink} from './heartwood.ts'
+import {DEVICE_BRANCHES, HeartwoodClient, HeartwoodError, OLD_FIRMWARE, newHeartwoodLink, type AddressProofFormat, type DeviceNote, type HeartwoodLink} from './heartwood.ts'
 import {identitySecretFor, type IdentityMode} from './identitysecret.ts'
 import {migrateNoteIds, noteIdResolver} from './noteids.ts'
 
@@ -3750,12 +3750,18 @@ export class Wallet {
     }
   }
 
+  private async deviceAddressProofFormat(entry: MintEntry): Promise<AddressProofFormat> {
+    const {protocol} = await this.askPatiently(() => fetchPayRequest(entry.payUrl, this.opts))
+    return protocol === 'post-swap' ? 'tagged' : 'legacy'
+  }
+
   // A device proof, checked against the key it must be by, over the digest
   // this wallet builds itself for the domain the request goes to: a device
   // answering for another key, name or mint is caught here, not by the mint.
   private checkDeviceProof(
     sig: string,
     key: Uint8Array,
+    format: AddressProofFormat,
     action: 'register' | 'update' | 'unregister',
     server: string,
     name: string,
@@ -3763,7 +3769,8 @@ export class Wallet {
   ): void {
     let valid = false
     try {
-      valid = schnorr.verify(hexToBytes(sig), addressProofDigest(action, spendDomainOf(server), name, cx1), key)
+      const digest = format === 'tagged' ? taggedAddressProofDigest : legacyAddressProofDigest
+      valid = schnorr.verify(hexToBytes(sig), digest(action, spendDomainOf(server), name, cx1), key)
     } catch {
       valid = false
     }
@@ -3823,19 +3830,21 @@ export class Wallet {
       if (!moneyer) {
         throw new WalletUsageError(`${entry.host} pays a name only to its share; \`heartwood address unregister\` releases it instead.`)
       }
-      await this.deviceRelease(client, entry.host, server, wanted, address)
+      await this.deviceRelease(client, entry, wanted, address)
       return {address, toKeys: false}
     }
 
     if (await this.namePaysKeys(server, wanted)) {
-      await this.deviceMove(client, entry.host, server, wanted, address)
+      await this.deviceMove(client, entry, wanted, address)
       return {address, toKeys: true}
     }
+    // Moneyer's NIP-98 /names route retains the legacy digest.
+    const format = moneyer ? 'legacy' : await this.deviceAddressProofFormat(entry)
     for (let attempt = 1; ; attempt++) {
       const share = await this.deviceShare(client, entry.host, this.nextDeviceShare(client, entry.host))
       try {
-        const {sig} = await client.addressProof(entry.host, wanted, {action: 'register', share: share.share, cx1: share.cx1})
-        this.checkDeviceProof(sig, share.key, 'register', server, wanted, share.cx1)
+        const {sig} = await client.addressProof(entry.host, wanted, {action: 'register', share: share.share, cx1: share.cx1}, format)
+        this.checkDeviceProof(sig, share.key, format, 'register', server, wanted, share.cx1)
         // Spent before it is sent: a registration whose answer is lost is
         // still found among the shares handed out, and moved on from.
         this.spendDeviceShare(client, entry.host, share.share)
@@ -3853,7 +3862,7 @@ export class Wallet {
         await this.unspendDeviceShare(client, entry.host, share.share, err)
         // A cx1 on file after all: move it, as any LUD-26 mint does.
         if (/already registered/i.test(reasonOf(err))) {
-          await this.deviceMove(client, entry.host, server, wanted, address)
+          await this.deviceMove(client, entry, wanted, address)
           return {address, toKeys: true}
         }
         // A share some other wallet on this device's key handed out.
@@ -3896,7 +3905,10 @@ export class Wallet {
   // LUD-26's PUT off whichever key on file the mint holds, onto the
   // device's next share. A key the mint refuses as not the one on file is
   // passed over for the next; nothing else is retried.
-  private async deviceMove(client: HeartwoodClient, host: string, server: string, name: string, address: string): Promise<void> {
+  private async deviceMove(client: HeartwoodClient, entry: MintEntry, name: string, address: string): Promise<void> {
+    const host = entry.host
+    const server = this.addressServer(entry)
+    const format = await this.deviceAddressProofFormat(entry)
     let refused: unknown = null
     for await (const onFile of this.deviceKeysOnFile(client, host, address)) {
       for (let attempt = 1; ; attempt++) {
@@ -3913,9 +3925,9 @@ export class Wallet {
             cx1: share.cx1,
             onFile: onFile.cx1,
             ...(onFile.share !== undefined ? {onFileShare: onFile.share} : {})
-          })
-          this.checkDeviceProof(sig, onFile.key, 'update', server, name, share.cx1)
-          this.checkDeviceProof(newsig!, share.key, 'register', server, name, share.cx1)
+          }, format)
+          this.checkDeviceProof(sig, onFile.key, format, 'update', server, name, share.cx1)
+          this.checkDeviceProof(newsig!, share.key, format, 'register', server, name, share.cx1)
           // spent before it is sent, as for a registration
           this.spendDeviceShare(client, host, share.share)
           await this.persist()
@@ -3939,18 +3951,21 @@ export class Wallet {
   }
 
   // LUD-26's DELETE, proven by whichever key on file the mint holds.
-  private async deviceRelease(client: HeartwoodClient, host: string, server: string, name: string, address: string): Promise<void> {
+  private async deviceRelease(client: HeartwoodClient, entry: MintEntry, name: string, address: string): Promise<void> {
+    const host = entry.host
+    const server = this.addressServer(entry)
     if (!(await this.namePaysKeys(server, name))) {
       throw new WalletUsageError(`${address} pays no keys, so there is nothing for the device to release.`)
     }
+    const format = await this.deviceAddressProofFormat(entry)
     let refused: unknown = null
     for await (const onFile of this.deviceKeysOnFile(client, host, address)) {
       const {sig} = await client.addressProof(host, name, {
         action: 'unregister',
         onFile: onFile.cx1,
         ...(onFile.share !== undefined ? {onFileShare: onFile.share} : {})
-      })
-      this.checkDeviceProof(sig, onFile.key, 'unregister', server, name)
+      }, format)
+      this.checkDeviceProof(sig, onFile.key, format, 'unregister', server, name)
       try {
         await unregisterAddressWithProof(server, name, sig, this.opts)
       } catch (err) {
@@ -3981,7 +3996,7 @@ export class Wallet {
     const entry = this.mintEntry(options.mintHost)
     const client = this.heartwoodClient(transport)
     const address = `${wanted}@${entry.host}`
-    await this.deviceRelease(client, entry.host, this.addressServer(entry), wanted, address)
+    await this.deviceRelease(client, entry, wanted, address)
     return {address}
   }
 
