@@ -49,6 +49,10 @@ export const OLD_FIRMWARE =
 export type DeviceBranchKind = 'legacy' | 'superseded'
 export const DEVICE_BRANCHES: readonly DeviceBranchKind[] = ['legacy', 'superseded']
 
+export type AddressProofFormat = 'legacy' | 'tagged'
+
+const TAGGED_PROOF_FIRMWARE = 'Update Heartwood to sign the tagged LUD-26 address proofs this mint requires.'
+
 // What a LUD-26 address proof is asked to sign.
 export type AddressProofAsk =
   | {action: 'register'; share: number; cx1: string}
@@ -268,8 +272,14 @@ export class HeartwoodClient {
   // against the key it expects. Firmware from before shares answers in its
   // old shape, or that it does not know the method, and either way says
   // only that the firmware needs updating.
-  async addressProof(host: string, name: string, ask: AddressProofAsk): Promise<{sig: string; newsig?: string}> {
+  async addressProof(
+    host: string,
+    name: string,
+    ask: AddressProofAsk,
+    format: AddressProofFormat = 'legacy'
+  ): Promise<{sig: string; newsig?: string}> {
     const fields: Record<string, unknown> = {host, name, action: ask.action}
+    if (format === 'tagged') fields.proof_format = format
     if (ask.action !== 'unregister') {
       fields.share = ask.share
       fields.cx1 = ask.cx1
@@ -278,9 +288,9 @@ export class HeartwoodClient {
       fields.on_file = ask.onFile
       if (ask.onFileShare !== undefined) fields.on_file_share = ask.onFileShare
     }
-    let res: {sig?: unknown; newsig?: unknown; pubkey?: unknown}
+    let res: {sig?: unknown; newsig?: unknown; pubkey?: unknown; proof_format?: unknown}
     try {
-      res = await this.note<{sig?: unknown; newsig?: unknown; pubkey?: unknown}>('heartwood_note_address_proof', fields, true)
+      res = await this.note('heartwood_note_address_proof', fields, true)
     } catch (err) {
       if (err instanceof HeartwoodError && /unknown( note)? method|unsupported method|method not supported/i.test(err.message)) {
         throw new HeartwoodError(OLD_FIRMWARE)
@@ -291,6 +301,7 @@ export class HeartwoodClient {
     if (!hex(res.sig) || typeof res.pubkey !== 'string' || (ask.action === 'update' && !hex(res.newsig))) {
       throw new HeartwoodError(OLD_FIRMWARE)
     }
+    if (format === 'tagged' && res.proof_format !== format) throw new HeartwoodError(TAGGED_PROOF_FIRMWARE)
     return {sig: res.sig.toLowerCase(), ...(ask.action === 'update' ? {newsig: String(res.newsig).toLowerCase()} : {})}
   }
 

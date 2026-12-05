@@ -4,6 +4,8 @@ import {afterEach, describe, expect, it} from 'vitest'
 import {finalizeEvent, generateSecretKey, getPublicKey, matchFilter, nip19, type Event, type Filter} from 'nostr-tools'
 import {nip44} from 'nostr-tools'
 import {createFakeBackend, createMoneyer, type FakeBackend, type Moneyer} from '@forgesworn/moneyer'
+import {addressProofDigest as taggedAddressProofDigest, type AddressProofAction} from '@lnurlcash/kit-next'
+import {createMockMint, type MockMint} from 'lnurlcash-conformance-next/mock-mint'
 import {bolt11PaymentHash} from 'farrier-kit/bolt11'
 import {hmac} from '@noble/hashes/hmac.js'
 import {sha256} from '@noble/hashes/sha2.js'
@@ -86,7 +88,7 @@ const fakeHeartwood = (relay: string) => {
   let answerAs = pubkey
   // How it answers heartwood_note_address_proof: as the firmware does, as
   // firmware from before the method does, or wrongly in one of two ways.
-  let proofMode: 'ok' | 'unknown' | 'wrongBranch' | 'wrongDomain' = 'ok'
+  let proofMode: 'ok' | 'unknown' | 'wrongBranch' | 'wrongDomain' | 'legacyOnly' = 'ok'
   // 0.18.0-beta.24 ('purposes'): a claim names its purpose (2 when it does
   // not), is found on the current branch or, given its `p`, the superseded
   // one, carries its certificate as `c` (or `sig`), and a key note exports
@@ -146,10 +148,13 @@ const fakeHeartwood = (relay: string) => {
           return ok({host, domain: signed.domain, name, action, cx1: signed.cx1, sig: signed.sig})
         }
         const domain = proofMode === 'wrongDomain' ? 'other.example' : host.replace(/:\d+$/, '').toLowerCase()
-        const sign = (key: Uint8Array, act: string, cx1?: string) => {
+        const tagged = fields.proof_format === 'tagged' && proofMode !== 'legacyOnly'
+        const format = tagged ? {proof_format: 'tagged'} : {}
+        const sign = (key: Uint8Array, act: AddressProofAction, cx1?: string) => {
           const signer = proofMode === 'wrongBranch' ? shareNode('other.example', 0).privateKey! : key
           const message = `LNURLcash:${act}:${domain}:${name}${cx1 ? `:${cx1}` : ''}`
-          return {sig: bytesToHex(schnorr.sign(sha256(utf8ToBytes(message)), signer, new Uint8Array(32))), pubkey: bytesToHex(schnorr.getPublicKey(signer))}
+          const digest = tagged ? taggedAddressProofDigest(act, domain, name, cx1) : sha256(utf8ToBytes(message))
+          return {sig: bytesToHex(schnorr.sign(digest, signer, new Uint8Array(32))), pubkey: bytesToHex(schnorr.getPublicKey(signer))}
         }
         const refuse = (message: string) => ({result: JSON.stringify({ok: false, error: 'bad_request', message})})
         proofs.push(fields)
@@ -157,16 +162,16 @@ const fakeHeartwood = (relay: string) => {
           const n = Number(fields.share)
           if (fields.cx1 !== shareCx1Of(host, n)) return refuse('that cx1 is not the share named')
           const signed = sign(shareNode(host, n).privateKey!, 'register', String(fields.cx1))
-          return ok({share: n, cx1: fields.cx1, ...signed})
+          return ok({share: n, cx1: fields.cx1, ...format, ...signed})
         }
         const onFile = keyOnFile(host, String(fields.on_file))
         if (!onFile) return refuse('that cx1 is not one of this device\'s')
-        if (action === 'unregister') return ok(sign(onFile, 'unregister'))
+        if (action === 'unregister') return ok({...format, ...sign(onFile, 'unregister')})
         const n = Number(fields.share)
         if (fields.cx1 !== shareCx1Of(host, n) || fields.cx1 === fields.on_file) return refuse('that cx1 is not the share named')
         const signed = sign(onFile, 'update', String(fields.cx1))
         const fresh = sign(shareNode(host, n).privateKey!, 'register', String(fields.cx1))
-        return ok({share: n, cx1: fields.cx1, ...signed, newsig: fresh.sig, newpubkey: fresh.pubkey})
+        return ok({share: n, cx1: fields.cx1, ...format, ...signed, newsig: fresh.sig, newpubkey: fresh.pubkey})
       }
       case 'heartwood_note_claim': {
         // The firmware's claim_key_note: derive the key at `index` of the
@@ -438,6 +443,50 @@ const provenBy = (cx1: string, message: string, sig: string): boolean =>
 
 // A request that never came back, in the kit's words or fetch's.
 const UNREACHABLE = /fetch failed|failed to reach the service/i
+
+describe('Heartwood addresses at a mint using conformance 0.19.0', () => {
+  let currentMint: MockMint
+  afterEach(async () => { await currentMint?.close() })
+
+  const setUpCurrentMint = async () => {
+    currentMint = await createMockMint({addressFeeMsat: 0})
+    const host = new URL(currentMint.url).host
+    const device = fakeHeartwood('wss://device.test')
+    const mutations: string[] = []
+    const {wallet, data} = makeWallet({fetch: (input, init) => {
+      if (init?.method && init.method !== 'GET' && new URL(String(input)).pathname === '/.well-known/lnurlp/alice') {
+        mutations.push(init.method)
+      }
+      return fetch(input, init)
+    }})
+    await wallet.addMint(`mint@${host}`)
+    delete data.mints[0]!.protocol
+    await wallet.linkHeartwood(device.transport, device.uri)
+    return {wallet, device, mutations, host}
+  }
+
+  it('registers, moves and unregisters with tagged proofs even with a saved legacy mint entry', async () => {
+    const {wallet, device, mutations, host} = await setUpCurrentMint()
+    const address = `alice@${host}`
+    await expect(wallet.heartwoodNameToKeys(device.transport, 'alice')).resolves.toEqual({address, toKeys: true})
+    expect(wallet.data.settings.heartwoodNames?.[address]?.cx1).toBe(device.shareCx1Of(host, 0))
+    await expect(wallet.heartwoodNameToKeys(device.transport, 'alice')).resolves.toEqual({address, toKeys: true})
+    expect(wallet.data.settings.heartwoodNames?.[address]?.cx1).toBe(device.shareCx1Of(host, 1))
+    await expect(wallet.heartwoodUnregisterName(device.transport, 'alice')).resolves.toEqual({address})
+    expect(wallet.data.settings.heartwoodNames?.[address]).toBeUndefined()
+    expect(device.proofs.map(p => [p.action, p.proof_format])).toEqual([
+      ['register', 'tagged'], ['update', 'tagged'], ['unregister', 'tagged']
+    ])
+    expect(mutations).toEqual(['POST', 'PUT', 'DELETE'])
+  })
+
+  it('rejects firmware that ignored the tagged format without submitting its proof', async () => {
+    const {wallet, device, mutations} = await setUpCurrentMint()
+    device.proofMode('legacyOnly')
+    await expect(wallet.heartwoodNameToKeys(device.transport, 'alice')).rejects.toThrow(/update heartwood/i)
+    expect(mutations).toEqual([])
+  })
+})
 
 describe("a name a heartwood's key owns, on the heartwood's LUD-26 shares", () => {
   it("registers a name that pays no key yet to the device's share 0, as its npub, at moneyer", async () => {
