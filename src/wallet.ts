@@ -3229,8 +3229,9 @@ export class Wallet {
         await this.recordName(address, share.encoded)
         return {address, toKeys: true}
       } catch (err) {
-        // A cx1 is on file already: move it, as any LUD-26 mint does.
-        if (!/already registered/i.test(reasonOf(err))) throw err
+        // A name registered directly with LUD-26 has no NIP-98 owner.
+        // The PUT below proves ownership with the share already on file.
+        if (!/already registered|^that name is taken\.?$/i.test(reasonOf(err))) throw err
       }
     }
 
