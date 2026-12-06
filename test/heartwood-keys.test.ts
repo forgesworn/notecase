@@ -3,8 +3,8 @@ import {schnorr} from '@noble/curves/secp256k1.js'
 import {afterEach, describe, expect, it, vi} from 'vitest'
 import {finalizeEvent, generateSecretKey, getPublicKey, matchFilter, nip19, type Event, type Filter} from 'nostr-tools'
 import {nip44} from 'nostr-tools'
-import {createFakeBackend, createMoneyer, type FakeBackend, type Moneyer} from '@forgesworn/moneyer'
-import {addressProofDigest as taggedAddressProofDigest, type AddressProofAction} from '@lnurlcash/kit-next'
+import type {FakeBackend} from '@forgesworn/moneyer'
+import {addressProofDigest as taggedAddressProofDigest, decodeCs1WithAmount as decodeTimedCertificate, type AddressProofAction} from '@lnurlcash/kit-next'
 import {createMockMint, type MockMint} from 'lnurlcash-conformance-next/mock-mint'
 import {bolt11PaymentHash} from 'farrier-kit/bolt11'
 import {hmac} from '@noble/hashes/hmac.js'
@@ -36,6 +36,7 @@ import {HDKey} from '@scure/bip32'
 import {HeartwoodClient, NIP46_KIND, type DeviceNote} from '../src/heartwood.ts'
 import type {NostrTransport} from '../src/nostr.ts'
 import {legacyEcdsaCk1, makeWallet} from './helpers.ts'
+import {moneyerReleases, type MoneyerRelease, type TestMoneyer} from './moneyer-fixture.ts'
 
 // A lightning address owned by a heartwood's own npub, paid to the device's
 // own keys (LUD-25 Part 2). The device derives its address branch from that
@@ -354,7 +355,7 @@ const freePort = (): Promise<number> =>
     })
   })
 
-type Mint = {moneyer: Moneyer; backend: FakeBackend; host: string; relay: ReturnType<typeof memoryRelay>}
+type Mint = {moneyer: TestMoneyer; backend: FakeBackend; host: string; relay: ReturnType<typeof memoryRelay>}
 let mint: Mint | null = null
 afterEach(async () => {
   await mint?.moneyer.close()
@@ -363,11 +364,11 @@ afterEach(async () => {
 
 // Registration closed, as on moneyer.dev: the name is the operator's to give,
 // and its owner can still say where it pays.
-const startMint = async (): Promise<Mint> => {
+const startMint = async (release: MoneyerRelease): Promise<Mint> => {
   const port = await freePort()
-  const backend = createFakeBackend()
+  const backend = release.createFakeBackend()
   const relay = memoryRelay()
-  const moneyer = await createMoneyer(
+  const moneyer = await release.createMoneyer(
     {
       host: '127.0.0.1',
       port,
@@ -407,8 +408,8 @@ const pay = async (theMint: Mint, name: string, amountMsat: number): Promise<voi
   await waitFor(() => theMint.relay.stored.filter(e => e.kind === 1059).length > before)
 }
 
-const setUp = async () => {
-  const theMint = await startMint()
+const setUpMint = async (release: MoneyerRelease) => {
+  const theMint = await startMint(release)
   const device = fakeHeartwood('wss://device.test')
   // What moneyer's POST /names was sent, as the NIP-98 request committed to
   // it, and the forms LUD-26's DELETE carried.
@@ -512,7 +513,13 @@ describe('Heartwood addresses at a mint using conformance 0.19.0', () => {
   })
 })
 
-describe("a name a heartwood's key owns, on the heartwood's LUD-26 shares", () => {
+describe.each(moneyerReleases)('Heartwood LUD-26 shares on Moneyer $version', release => {
+  const setUp = () => setUpMint(release)
+  const proofFormat = release.postSwap ? {proof_format: 'tagged'} : {}
+  const unregisterDigest = release.postSwap
+    ? taggedAddressProofDigest('unregister', '127.0.0.1', 'donkey')
+    : sha256(utf8ToBytes('LNURLcash:unregister:127.0.0.1:donkey'))
+
   it("registers a name that pays no key yet to the device's share 0, as its npub, at moneyer", async () => {
     const {theMint, device, wallet, bodies} = await setUp()
     const result = await wallet.heartwoodNameToKeys(device.transport, 'donkey')
@@ -536,14 +543,14 @@ describe("a name a heartwood's key owns, on the heartwood's LUD-26 shares", () =
     expect(theMint.moneyer.store.zapName('donkey')?.cx1).toBe(share0)
     // one hold, signed by the whole branch's own key; no NIP-98 request
     expect(device.log.filter(m => m !== 'heartwood_note_address')).toEqual(['connect', 'heartwood_note_address_proof'])
-    expect(device.proofs).toEqual([{host: theMint.host, name: 'donkey', action: 'update', share: 0, cx1: share0, on_file: branch}])
+    expect(device.proofs).toEqual([{host: theMint.host, name: 'donkey', action: 'update', share: 0, cx1: share0, on_file: branch, ...proofFormat}])
     expect(bodies).toEqual([])
 
     // recorded, so the next move is from share 0, named, and again one card
     await wallet.heartwoodNameToKeys(device.transport, 'donkey')
     const share1 = device.shareCx1Of(theMint.host, 1)
     expect(theMint.moneyer.store.zapName('donkey')?.cx1).toBe(share1)
-    expect(device.proofs[1]).toEqual({host: theMint.host, name: 'donkey', action: 'update', share: 1, cx1: share1, on_file: share0, on_file_share: 0})
+    expect(device.proofs[1]).toEqual({host: theMint.host, name: 'donkey', action: 'update', share: 1, cx1: share1, on_file: share0, on_file_share: 0, ...proofFormat})
     expect(device.proofs).toHaveLength(2)
   })
 
@@ -563,8 +570,8 @@ describe("a name a heartwood's key owns, on the heartwood's LUD-26 shares", () =
     const back = await wallet.heartwoodNameToKeys(device.transport, 'donkey', {toKeys: false})
     expect(back).toEqual({address: `donkey@${theMint.host}`, toKeys: false})
     expect(theMint.moneyer.store.zapName('donkey')).toMatchObject({cx1: null, pubkey: device.pubkey})
-    expect(device.proofs[1]).toEqual({host: theMint.host, name: 'donkey', action: 'unregister', on_file: share0, on_file_share: 0})
-    expect(provenBy(share0, 'LNURLcash:unregister:127.0.0.1:donkey', deletes[0]!.sig)).toBe(true)
+    expect(device.proofs[1]).toEqual({host: theMint.host, name: 'donkey', action: 'unregister', on_file: share0, on_file_share: 0, ...proofFormat})
+    expect(schnorr.verify(hexToBytes(deletes[0]!.sig), unregisterDigest, proofKey(share0))).toBe(true)
     expect(wallet.data.settings.heartwoodNames).toEqual({})
   })
 
@@ -573,7 +580,7 @@ describe("a name a heartwood's key owns, on the heartwood's LUD-26 shares", () =
     const cx1 = onDeviceBranch(theMint, device)
     await expect(wallet.heartwoodUnregisterName(device.transport, 'donkey')).resolves.toEqual({address: `donkey@${theMint.host}`})
     expect(deletes).toHaveLength(1)
-    expect(provenBy(cx1, 'LNURLcash:unregister:127.0.0.1:donkey', deletes[0]!.sig)).toBe(true)
+    expect(schnorr.verify(hexToBytes(deletes[0]!.sig), unregisterDigest, proofKey(cx1))).toBe(true)
     expect(device.log.filter(m => m === 'heartwood_note_address_proof')).toHaveLength(1)
     expect(device.log).not.toContain('sign_event')
     // a moneyer name stays its Nostr key's, paying gift-wrapped notes again
@@ -634,7 +641,13 @@ describe("a name a heartwood's key owns, on the heartwood's LUD-26 shares", () =
     expect(scan.scanned).toBe(5 * 3 + (1 + 3) + 3 + 3 * 2)
     const kept = device.notes[0]!
     expect(kept.host).toBe(`${theMint.host}/w`)
-    expect(isCs1WithAmount(kept.sig!)).toBe(true)
+    if (release.postSwap) {
+      const certificate = decodeTimedCertificate(kept.sig!)
+      expect(certificate?.amountMsat).toBe(21_000)
+      expect(certificate?.t).toBeGreaterThan(0)
+    } else {
+      expect(isCs1WithAmount(kept.sig!)).toBe(true)
+    }
     // the claim names its purpose and carries the certificate as LUD-25's c
     expect(device.claims[0]).toMatchObject({purpose: LEGACY_NOTE_PURPOSE_LIGHTNING_ADDRESS, c: kept.sig})
     expect(device.claims[0]).not.toHaveProperty('sig')
