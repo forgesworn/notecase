@@ -1,14 +1,8 @@
 import {afterEach, describe, expect, it} from 'vitest'
-import {
-  createFakeBackend,
-  createMoneyer,
-  fakeBolt11,
-  type Moneyer,
-  type FakeBackend,
-  type MoneyerConfig
-} from '@forgesworn/moneyer'
+import {fakeBolt11, type FakeBackend, type MoneyerConfig} from '@forgesworn/moneyer'
+import {bearerNote, encodeCp1} from '@lnurlcash/kit-next'
 import {bolt11PaymentHash} from 'farrier-kit/bolt11'
-import {fetchInvoiceVerification, hashK1, isCp1} from '../src/lnurlcash.js'
+import {AmbiguousMintError, fetchInvoiceVerification, hashK1} from '../src/lnurlcash.js'
 import {bytesToHex, randomBytes} from '@noble/hashes/utils.js'
 import {sha256} from '@noble/hashes/sha2.js'
 import {hexToBytes} from '@noble/hashes/utils.js'
@@ -17,16 +11,17 @@ import {secp256k1} from '@noble/curves/secp256k1.js'
 import {payWithNwc} from '../src/nwc.ts'
 import {createFakeNwcWallet} from './nwc-fake.ts'
 import {makeWallet} from './helpers.ts'
+import {currentMoneyer, legacyMoneyer, moneyerReleases, type MoneyerRelease, type TestMoneyer} from './moneyer-fixture.ts'
 
 // The whole ForgeSworn stack in one room: notecase (this wallet) against
 // moneyer (our mint), with an NWC wallet on the side paying and receiving
 // - every library in the dogfood matrix exercised end to end, value
 // conserved at every step, both sides' books balancing.
 
-let mint: {moneyer: Moneyer; backend: FakeBackend} | null = null
-const startMint = async (overrides: Partial<MoneyerConfig> = {}) => {
-  const backend = createFakeBackend()
-  const moneyer = await createMoneyer(
+let mint: {moneyer: TestMoneyer; backend: FakeBackend} | null = null
+const startMint = async (overrides: Partial<MoneyerConfig> = {}, release: MoneyerRelease = legacyMoneyer) => {
+  const backend = release.createFakeBackend()
+  const moneyer = await release.createMoneyer(
     {
       host: '127.0.0.1',
       port: 0,
@@ -116,8 +111,8 @@ describe('naming the note it is about to mint', () => {
   // Current LUD-25 mints reject a bare LUD-06 quote. The
   // property that keeps this wallet working against either is simply that it
   // never sends one - it names the output every time the mint says it can.
-  it('always carries a well-formed comment on the mint quote', async () => {
-    const {moneyer} = await startMint()
+  it.each(moneyerReleases)('names the quote on Moneyer $version', async release => {
+    const {moneyer} = await startMint({}, release)
     const quotes: URL[] = []
     const spyFetch: typeof fetch = (input, init) => {
       const url = new URL(input.toString())
@@ -130,13 +125,15 @@ describe('naming the note it is about to mint', () => {
     await wallet.wallet.startMint(21_000)
 
     expect(quotes.length).toBe(1)
-    // the note it is about to mint, named by its 64-hex h: as `comment`, the
-    // one shape every mint generation that reads a comment takes, and as `h`,
-    // all an older moneyer reads
-    const pending = wallet.data.pendingMints[0]!
-    const comment = quotes[0]!.searchParams.get('comment')
-    expect(comment).toBe(hashK1(pending.namedK1!))
-    expect(quotes[0]!.searchParams.get('h')).toBe(comment)
+    const outputHash = hashK1(wallet.data.pendingMints[0]!.namedK1!)
+    const quote = quotes[0]!.searchParams
+    if (release.postSwap) {
+      expect(quote.get('comment')).toBe(encodeCp1(bearerNote(hexToBytes(outputHash)).outputKey))
+      expect(quote.has('h')).toBe(false)
+    } else {
+      expect(quote.get('comment')).toBe(outputHash)
+      expect(quote.get('h')).toBe(outputHash)
+    }
   })
 
   // A moneyer from before LUD-25's comment reads the name only as `h`, says
@@ -230,8 +227,8 @@ describe('mint quotes and the payRequest metadata (LUD-06)', () => {
 })
 
 describe('notecase against moneyer', () => {
-  it('runs the full circle: NWC-paid mint, send, receive, melt back to NWC', async () => {
-    const {moneyer, backend} = await startMint()
+  it.each(moneyerReleases)('mints, sends, receives and melts through NWC on Moneyer $version', async release => {
+    const {moneyer, backend} = await startMint({}, release)
     const mintAddress = `mint@${new URL(moneyer.url).host}`
 
     // The NWC wallet "pays" mint invoices by settling them at moneyer's
@@ -306,6 +303,42 @@ describe('notecase against moneyer', () => {
     expect(nwc.requests.map(request => request.method)).toContain('make_invoice')
   })
 
+  it('replays a committed POST swap after losing the first response on Moneyer 0.24.0', async () => {
+    const {moneyer, backend} = await startMint({}, currentMoneyer)
+    const posts: string[] = []
+    let dropResponse = false
+    const {wallet} = makeWallet({fetch: async (input, init) => {
+      const response = await fetch(input, init)
+      if (init?.method === 'POST' && new URL(String(input)).pathname === '/w/cb') {
+        posts.push(String(init.body))
+        if (dropResponse) {
+          dropResponse = false
+          expect(response.ok).toBe(true)
+          await response.body?.cancel()
+          throw new TypeError('Connection lost after the swap')
+        }
+      }
+      return response
+    }})
+    await wallet.addMint(`mint@${new URL(moneyer.url).host}`)
+    const {pending} = await wallet.startMint(21_000)
+    backend.control.settleInvoice(pending.id)
+    const {note} = await wallet.claimMint(pending)
+    posts.length = 0
+
+    dropResponse = true
+    await expect(wallet.rotateLive(note)).rejects.toBeInstanceOf(AmbiguousMintError)
+    expect(posts).toHaveLength(1)
+    expect(moneyer.store.noteById(note.id)?.state).toBe('burned')
+
+    await wallet.reconcile()
+    expect(posts).toEqual([posts[0], posts[0]])
+    expect(wallet.liveNotes()).toHaveLength(1)
+    expect(wallet.liveNotes()[0]!.id).not.toBe(note.id)
+    expect(wallet.balanceMsat()).toBe(21_000)
+    expect(moneyer.store.outstandingLiabilityMsat()).toBe(21_000)
+  })
+
   it('claims a manually paid mint through LUD-21 polling', async () => {
     const {moneyer, backend} = await startMint()
     const wallet = makeWallet()
@@ -326,8 +359,8 @@ describe('notecase against moneyer', () => {
     expect(moneyer.store.noteById(pending.id)).toBeFalsy()
   })
 
-  it('recovers a melt moneyer restores after a failed payment', async () => {
-    const {moneyer, backend} = await startMint()
+  it.each(moneyerReleases)('recovers a failed melt on Moneyer $version', async release => {
+    const {moneyer, backend} = await startMint({}, release)
     const wallet = makeWallet()
     await wallet.wallet.addMint(`mint@${new URL(moneyer.url).host}`)
 
@@ -353,32 +386,23 @@ describe('notecase against moneyer', () => {
     expect(moneyer.store.outstandingLiabilityMsat()).toBe(21_000)
   })
 
-  // The mint keeps whole sats: LUD-25 says nothing about rounding, and both
-  // moneyer and dni's reference mint ceiling the fee, which is the LOW end
-  // of what the advertised formula allows. A wallet that quotes the other
-  // end promises a holder more than it can hand over. This is the arithmetic
-  // that used to disagree, run against the mint itself rather than a model
-  // of it.
-  it('is credited the floor of the fee band, not the hope', async () => {
-    // The live posture: 1 sat plus 0.2%, which on this amount leaves the
-    // fee 300 msat short of a whole sat and forces the question.
-    const {moneyer, backend} = await startMint({mintFee: {baseFeeMsat: 1000, feePpm: 2000}})
+  it.each(moneyerReleases)('reconciles the fee and credited value on Moneyer $version', async release => {
+    // 1 sat plus 0.2% leaves an exact credit of 148,700 msat. The older mint
+    // rounds it down to 148,000 msat and the wallet shows a range.
+    const {moneyer, backend} = await startMint({mintFee: {baseFeeMsat: 1000, feePpm: 2000}}, release)
+    const expectedCredit = release.postSwap ? 148_700 : 148_000
     const wallet = makeWallet()
     await wallet.wallet.addMint(`mint@${new URL(moneyer.url).host}`)
 
     const {pending} = await wallet.wallet.startMint(150_000)
     expect(pending.expectedNetMsat).toBe(148_700)
-    expect(pending.minNetMsat).toBe(148_000)
+    expect(pending.minNetMsat).toBe(expectedCredit)
 
     backend.control.settleInvoice(pending.id)
     const claimed = await wallet.wallet.awaitMint(pending, {timeoutMs: 5_000, intervalMs: 20})
 
-    // What the mint actually credited. Showing expectedNetMsat would have
-    // been a 700 msat lie told to the holder before they paid.
-    expect(claimed?.note.amountMsat).toBe(pending.minNetMsat)
-    expect(claimed!.note.amountMsat).toBeLessThan(pending.expectedNetMsat)
-    expect(claimed!.note.amountMsat % 1000).toBe(0)
-    expect(moneyer.store.outstandingLiabilityMsat()).toBe(claimed!.note.amountMsat)
+    expect(claimed?.note.amountMsat).toBe(expectedCredit)
+    expect(moneyer.store.outstandingLiabilityMsat()).toBe(expectedCredit)
   })
 
   it('states one figure when the fee lands on a whole sat anyway', async () => {
@@ -449,8 +473,8 @@ describe("a seeded wallet's own notes at moneyer", () => {
   // LUD-26's wallet and change chains against the mint moneyer.dev runs:
   // a quote named by cp1, a split into a cp1 pair, and the words finding it
   // all again by key alone.
-  it('mints, splits and restores on the wallet and change chains', async () => {
-    const {moneyer, backend} = await startMint()
+  it.each(moneyerReleases)('mints, splits and restores on the wallet and change chains on Moneyer $version', async release => {
+    const {moneyer, backend} = await startMint({}, release)
     const host = new URL(moneyer.url).host
     const seedHex = bytesToHex(randomBytes(64))
     const first = makeWallet()
