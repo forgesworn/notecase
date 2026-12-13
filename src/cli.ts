@@ -3,7 +3,7 @@ import {parseArgs} from 'node:util'
 import {createInterface} from 'node:readline/promises'
 import {Writable} from 'node:stream'
 import {utf8ToBytes} from '@noble/hashes/utils.js'
-import {splitSecret, shareToWords, wordsToShare, reconstructSecret} from '@forgesworn/shamir-words'
+import {splitSecret, shareToWords, wordsToShare, reconstructSecretStrict} from '@forgesworn/shamir-words'
 import {NoteSpentError, NoteUnknownError, toBech32Lnurl} from './lnurlcash.js'
 import {initWallet, openWallet, BadMnemonicError, NoWalletError, WrongPinError, seedFromMnemonic, type WalletStore} from './store.ts'
 import {
@@ -1698,7 +1698,7 @@ const main = async (): Promise<void> => {
         }
         if (collected.length === 0) throw new WalletUsageError('No shares given.')
         const threshold = collected[0]!.threshold
-        const secret = reconstructSecret(collected, threshold)
+        const secret = reconstructSecretStrict(collected, threshold)
         console.log(new TextDecoder().decode(Uint8Array.from(secret)))
       } else {
         console.log('backup export [--file <path>] | backup shares [--threshold N --count M] | backup recover-key')
