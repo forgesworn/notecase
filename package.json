@@ -67,7 +67,7 @@
   },
   "dependencies": {
     "@forgesworn/nwc-kit": "^0.1.7",
-    "@forgesworn/shamir-words": "^1.1.0",
+    "@forgesworn/shamir-words": "^1.3.0",
     "@lnurlcash/kit": "0.21.2",
     "@lnurlcash/kit-next": "npm:@lnurlcash/kit@0.22.0",
     "@noble/curves": "^2.4.0",
