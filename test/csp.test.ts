@@ -47,8 +47,9 @@ describe('the content policy', () => {
 
   it('lets nothing but our own bundle run', () => {
     const script = directives(metaPolicy()).get('script-src')
-    expect(script).toBe("'self'")
-    expect(script).not.toContain('unsafe-eval')
+    expect(script).toBe("'self' 'wasm-unsafe-eval'")
+    expect(script?.split(' ')).not.toContain("'unsafe-eval'")
+    expect(directives(metaPolicy()).get('worker-src')).toBe("'self' blob:")
   })
 
   it('refuses framing, a rewritten base and a form post', () => {
