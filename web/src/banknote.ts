@@ -1,4 +1,4 @@
-import {renderSVG} from 'uqr'
+import {encode, toSvg} from '@forgesworn/qr'
 import {rosette} from './guilloche.ts'
 import {amountInWords} from './note-words.ts'
 
@@ -76,7 +76,7 @@ export const banknote = (args: BanknoteArgs): HTMLElement => {
 
   const template = document.createElement('template')
   if (live) {
-    const qr = renderSVG((args.variant as {qrText: string}).qrText, {border: 1})
+    const qr = toSvg(encode((args.variant as {qrText: string}).qrText), {margin: 1})
     template.innerHTML = `
     <div class="nb nb--p" role="img" aria-label="A bearer note for ${args.sats} sats">
       ${corner(args.sats, 'tl', true)}${corner(args.sats, 'tr', false)}

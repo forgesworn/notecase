@@ -10,7 +10,7 @@ import '@fontsource/ibm-plex-mono/600.css'
 import './style.css'
 import {registerSW} from 'virtual:pwa-register'
 import {animate, stagger, svg as animeSvg, utils} from 'animejs'
-import {renderSVG} from 'uqr'
+import {encode, toSvg} from '@forgesworn/qr'
 import type {SetupBiometricResult} from 'keystore-kit'
 import {
   createInstallWatcher,
@@ -492,7 +492,7 @@ const topBar = (title: string, onBack: () => void): HTMLElement => {
 
 const qrCard = (text: string): HTMLElement => {
   const card = el('<div class="qr" role="img" aria-label="QR code"></div>')
-  card.innerHTML = renderSVG(text, {border: 1})
+  card.innerHTML = toSvg(encode(text), {margin: 1})
   return card
 }
 
