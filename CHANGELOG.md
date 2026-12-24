@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.33.0 - 2026-12-24
+
+App connections are answered over relays that carry them, and can be scanned.
+
+- A connection granted without naming relays used the inbox relays, one of
+  which refuses NIP-47 requests, so an app could connect and never be
+  answered. Grants now default to `wss://relay.primal.net` and
+  `wss://relay.snort.social`, and `notecase nwc grant --relays` names others.
+  **A connection keeps the relays it was granted with, so one that is not
+  being answered needs revoking and granting again.**
+- `notecase nwc serve` and the web wallet check that a relay takes requests,
+  and say so when none will carry a connection. A relay address that is not
+  `ws://` or `wss://` is refused when granting.
+- A dropped relay connection is opened again. Before, an abrupt drop left the
+  wallet unreachable while it said it was serving.
+- The web wallet shows a connection as a QR code (#131).
+- Recovery shares are checked against their threshold metadata before a
+  wallet is rebuilt from them. The backup format is unchanged (#129).
+- The web wallet draws and scans with ForgeSworn QR. A host serving it needs
+  the Content-Security-Policy in the README, which now allows WebAssembly and
+  `blob:` workers (#130).
+
 ## 0.32.3 - 2026-12-05
 
 Give Heartwood time to answer address-share lookups and scan claims when a
