@@ -127,15 +127,23 @@ const serveNwc = async (wallet: Wallet, save: () => Promise<void>, everyMs: numb
   if (!live.length) {
     throw new WalletUsageError('Nothing to serve - `notecase nwc grant <name>` hands out a connection first.')
   }
-  const transport = poolTransport()
+  const transport = poolTransport({keepAlive: true})
   const service = new NwcService({
     wallet: walletBridge(wallet),
     transport,
     persist: save,
     log: message => console.log(`[nwc] ${message}`)
   })
-  for (const grant of live) await service.serve(grant)
-  console.log(`Serving ${live.length} connection${live.length === 1 ? '' : 's'}. Ctrl-C to stop.`)
+  const reached = await Promise.all(live.map(grant => service.serve(grant)))
+  const serving = reached.filter(relays => relays.length > 0).length
+  if (serving === 0) {
+    service.close()
+    transport.close()
+    throw new WalletUsageError(
+      'No relay will carry these connections. Check the network, or revoke them and grant again to use other relays.'
+    )
+  }
+  console.log(`Serving ${serving} connection${serving === 1 ? '' : 's'}. Ctrl-C to stop.`)
   console.log('  This wallet answers only while this is running.')
 
   let stopping = false
@@ -279,6 +287,7 @@ const main = async (): Promise<void> => {
       copies: {type: 'string'},
       methods: {type: 'string'},
       budget: {type: 'string'},
+      relays: {type: 'string'},
       max: {type: 'string'},
       file: {type: 'string'},
       npub: {type: 'string'}
@@ -1481,6 +1490,7 @@ const main = async (): Promise<void> => {
         const grant = await wallet.grantNwc({
           name,
           ...(methods ? {methods} : {}),
+          ...(values.relays ? {relays: values.relays.split(',').map(part => part.trim()).filter(Boolean)} : {}),
           ...(values.budget === undefined ? {} : {budgetMsat: parseAmountMsat(values.budget, values.msat)}),
           ...(values.max === undefined ? {} : {maxPaymentMsat: parseAmountMsat(values.max, values.msat)})
         })
@@ -1522,7 +1532,7 @@ const main = async (): Promise<void> => {
         await serveNwc(wallet, store.save, values.wait ? Number(values.wait) * 1000 : 20_000)
       } else {
         console.log('nwc set <uri> | nwc status | nwc clear')
-        console.log('nwc grant <name> [--methods a,b] [--budget <sats>] [--max <sats>] | nwc grants')
+        console.log('nwc grant <name> [--methods a,b] [--budget <sats>] [--max <sats>] [--relays wss://a,wss://b] | nwc grants')
         console.log('nwc revoke <name|id> | nwc refill <name|id> [--budget <sats>] | nwc serve')
       }
       return

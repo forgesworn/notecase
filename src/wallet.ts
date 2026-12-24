@@ -122,6 +122,7 @@ import {
 } from './notesync.ts'
 import {
   BOOTSTRAP_RELAYS,
+  NWC_RELAYS,
   NotANoteWrapError,
   fetchWraps,
   identityFromSecret,
@@ -4794,7 +4795,7 @@ export class Wallet {
     if (this.nwcGrants().some(grant => !grant.revokedAt && grant.name.toLowerCase() === name.toLowerCase())) {
       throw new WalletUsageError(`There is already a live connection called ${name}.`)
     }
-    const relays = input.relays?.length ? input.relays : this.nostrRelays()
+    const relays = input.relays?.length ? input.relays : NWC_RELAYS
     const connection = newConnection({
       name,
       relays,

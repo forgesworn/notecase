@@ -251,7 +251,7 @@ notecase reconcile                     # resolves anything uncertain
 notecase nwc set                       # prompts for the connection URI
 notecase nwc status                    # is the connection reachable, and what can it do
 notecase nwc clear                     # forget it
-notecase nwc grant <name> [--methods a,b] [--budget <sats>] [--max <sats>]
+notecase nwc grant <name> [--methods a,b] [--budget <sats>] [--max <sats>] [--relays wss://a,wss://b]
 notecase nwc grants | nwc revoke <name> | nwc refill <name> [--budget <sats>]
 notecase nwc serve                     # answer NIP-47 for the grants above
 notecase nostr init                    # your npub + publishes your inbox relays (kind 10050)
@@ -479,6 +479,13 @@ lost beyond the invoice amount.
 
 `make_invoice` is a mint quote. The note appears when the invoice is paid,
 which the serve loop's reconcile tick claims.
+
+A connection is answered over `wss://relay.primal.net` and
+`wss://relay.snort.social` unless the grant names others with `--relays`. It
+does not use your inbox relays: carrying NIP-47 requests is a different job,
+and some relays that hold inbox lists refuse them. Serving says so if no
+relay will carry a connection. A connection keeps the relays it was granted
+with, so one handed out before this needs revoking and granting again.
 
 The web wallet has the same list under Settings → **Connected apps**:
 what exists, what each may do, what it has spent, and a revoke. A

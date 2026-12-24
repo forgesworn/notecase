@@ -1,4 +1,4 @@
-import {afterEach, describe, expect, it} from 'vitest'
+import {afterEach, describe, expect, it, vi} from 'vitest'
 import {createFakeBackend, createMoneyer, fakeBolt11, type FakeBackend, type Moneyer} from '@forgesworn/moneyer'
 import {bolt11PaymentHash} from 'farrier-kit/bolt11'
 import {bytesToHex, hexToBytes, randomBytes} from '@noble/hashes/utils.js'
@@ -6,11 +6,25 @@ import {sha256} from '@noble/hashes/sha2.js'
 import {finalizeEvent, matchFilter, nip44, type Event, type Filter} from 'nostr-tools'
 import {NwcClient} from '@forgesworn/nwc-kit'
 import type {NwcEvent, NwcFilter, NwcTransport} from '@forgesworn/nwc-kit'
-import type {NostrTransport} from '../src/nostr.ts'
+import {BOOTSTRAP_RELAYS, keepListening, NWC_RELAYS, onlyOnce, poolTransport, type NostrTransport} from '../src/nostr.ts'
 import {NwcService, connectionUri, newConnection} from '../src/nwcservice.ts'
 import {walletBridge} from '../src/nwcbridge.ts'
 import {payWithNwc} from '../src/nwc.ts'
 import {makeWallet} from './helpers.ts'
+
+// nostr-tools takes hold of WebSocket as it loads, so a test that brings its
+// own relay has to be standing in front of it before the imports above run.
+const sockets = vi.hoisted(() => {
+  const real = globalThis.WebSocket
+  const chosen: {use: (new (url: string) => object) | null} = {use: null}
+  globalThis.WebSocket = class {
+    static OPEN = 1
+    constructor(url: string) {
+      return new (chosen.use ?? real)(url)
+    }
+  } as unknown as typeof WebSocket
+  return chosen
+})
 
 // Somebody else spending through this wallet.
 //
@@ -448,6 +462,176 @@ describe('spending through a bearer-note wallet', () => {
     const client = new NwcClient(uri, {transport: relay.nwc, requestTimeoutMs: 300})
     await expect(client.payInvoice({invoice: payableInvoice(1_000).pr})).rejects.toThrow()
     expect(made.wallet.balanceMsat()).toBe(50_000)
+    client.close()
+    service.close()
+  })
+})
+
+describe('which relays carry a connection', () => {
+  it('defaults to relays that take requests, whatever the inbox relays are', async () => {
+    const made = makeWallet()
+    await made.wallet.setNostrRelays([...BOOTSTRAP_RELAYS])
+    expect((await made.wallet.grantNwc({name: 'default'})).relays).toEqual(NWC_RELAYS)
+    expect((await made.wallet.grantNwc({name: 'chosen', relays: [RELAY]})).relays).toEqual([RELAY])
+    for (const relay of ['foo', 'https://relay.example', '']) {
+      await expect(made.wallet.grantNwc({name: 'wrong', relays: [relay]})).rejects.toThrow('not a relay address')
+    }
+  })
+
+  it('does not count a relay that stores the info event but refuses requests', async () => {
+    const made = makeWallet()
+    const relay = fakeRelay()
+    const refusing: NostrTransport = {
+      ...relay.nostr,
+      publish: async (relays, event) => {
+        const ok = relays.filter(url => !(url === 'wss://profiles.test' && event.kind === 23194))
+        return {ok, failed: relays.filter(url => !ok.includes(url))}
+      }
+    }
+    const service = new NwcService({wallet: walletBridge(made.wallet), transport: refusing, persist: async () => {}})
+    const mixed = newConnection({name: 'mixed', relays: ['wss://profiles.test', RELAY]})
+    const deaf = newConnection({name: 'deaf', relays: ['wss://profiles.test']})
+    expect(await service.serve(mixed)).toEqual([RELAY])
+    expect(await service.serve(deaf)).toEqual([])
+    service.close()
+  })
+
+  it('answers while a slow relay is still taking the info event', async () => {
+    const made = makeWallet()
+    const relay = fakeRelay()
+    const slow: NostrTransport = {
+      ...relay.nostr,
+      publish: async (relays, event) => {
+        const result = await relay.nostr.publish(relays, event)
+        return event.kind === 13194 ? new Promise(() => {}) : result
+      }
+    }
+    const connection = await made.wallet.grantNwc({name: 'till', relays: [RELAY]})
+    const service = new NwcService({wallet: walletBridge(made.wallet), transport: slow, persist: async () => {}})
+    void service.serve(connection)
+    const client = new NwcClient(connectionUri(connection), {transport: relay.nwc, requestTimeoutMs: 2_000})
+    await expect(client.getInfo()).resolves.toMatchObject({methods: expect.arrayContaining(['get_info'])})
+    client.close()
+    service.close()
+  })
+})
+
+describe('a listener that stays up', () => {
+  it('opens again after every drop, looks back as far as before, and stops when told', () => {
+    vi.useFakeTimers({now: 1_000_000_000})
+    try {
+      const opened: Array<{since: number | undefined; drop: () => void; closed: boolean}> = []
+      const listener = keepListening(
+        (filter, dropped) => {
+          const one = {since: filter.since, drop: dropped, closed: false}
+          opened.push(one)
+          return {close: () => void (one.closed = true)}
+        },
+        {kinds: [23194], since: 1_000_000 - 300}
+      )
+      vi.advanceTimersByTime(3_600_000)
+      opened[0]!.drop()
+      opened[0]!.drop()
+      vi.advanceTimersByTime(1_000)
+      expect(opened.map(one => one.since)).toEqual([1_000_000 - 300, 1_003_601 - 300])
+
+      // Failing over and over, it keeps trying but backs off.
+      opened[1]!.drop()
+      vi.advanceTimersByTime(1_999)
+      expect(opened).toHaveLength(2)
+      vi.advanceTimersByTime(1)
+      expect(opened).toHaveLength(3)
+
+      listener.close()
+      expect(opened[2]!.closed).toBe(true)
+      opened[2]!.drop()
+      vi.advanceTimersByTime(60_000)
+      expect(opened).toHaveLength(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps one healthy connection open through its own pings', async () => {
+    let opened = 0
+    let pings = 0
+    class HealthyRelay {
+      static OPEN = 1
+      readyState = 0
+      onopen: (() => void) | null = null
+      onmessage: ((message: {data: string}) => void) | null = null
+      onclose: ((event: object) => void) | null = null
+      constructor() {
+        opened += 1
+        setTimeout(() => {
+          this.readyState = 1
+          this.onopen?.()
+        }, 5)
+      }
+      send(raw: string) {
+        const [verb, id] = JSON.parse(raw) as [string, string]
+        if (verb !== 'REQ') return
+        if (id.includes('ping')) pings += 1
+        setTimeout(() => this.onmessage?.({data: JSON.stringify(['EOSE', id])}), 5)
+      }
+      close() {
+        this.readyState = 3
+        this.onclose?.({})
+      }
+    }
+    vi.useFakeTimers()
+    sockets.use = HealthyRelay
+    try {
+      const transport = poolTransport({keepAlive: true})
+      const listener = transport.subscribe([RELAY], {kinds: [23194]}, () => {})
+      await vi.advanceTimersByTimeAsync(5 * 60_000)
+      expect(pings).toBeGreaterThan(5)
+      expect(opened).toBe(1)
+      listener.close()
+      transport.close()
+    } finally {
+      vi.useRealTimers()
+      sockets.use = null
+    }
+  })
+
+  it('passes on once what two relays both deliver', () => {
+    const got: string[] = []
+    const once = onlyOnce(event => got.push(event.id), 2)
+    for (const id of ['a', 'a', 'b', 'a', 'b', 'c']) once({id} as Event)
+    expect(got).toEqual(['a', 'b', 'c'])
+  })
+
+  it('pays once when the same request arrives twice at the same moment', async () => {
+    await startMoneyer()
+    const made = await fundedWallet(50_000)
+    const relay = fakeRelay()
+    const answers: Event[] = []
+    const doubled: NostrTransport = {
+      ...relay.nostr,
+      subscribe: (relays, filter, onEvent) =>
+        relay.nostr.subscribe(relays, filter, event => {
+          onEvent(event)
+          onEvent(event)
+        }),
+      publish: async (relays, event) => {
+        if (event.kind === 23195) answers.push(event)
+        return relay.nostr.publish(relays, event)
+      }
+    }
+    const connection = await made.wallet.grantNwc({
+      name: 'agent',
+      relays: [RELAY],
+      methods: ['get_info', 'pay_invoice'],
+      budgetMsat: 30_000
+    })
+    const service = new NwcService({wallet: walletBridge(made.wallet), transport: doubled, persist: async () => {}})
+    await service.serve(connection)
+    const client = new NwcClient(connectionUri(connection), {transport: relay.nwc, requestTimeoutMs: 5_000})
+    await client.payInvoice({invoice: payableInvoice(10_000).pr})
+    await new Promise(resolve => setTimeout(resolve, 300))
+    expect(made.wallet.balanceMsat()).toBe(40_000)
+    expect(answers).toHaveLength(1)
     client.close()
     service.close()
   })
