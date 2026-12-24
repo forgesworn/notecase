@@ -3385,9 +3385,13 @@ const viewCheck = (): void => {
 // list, the budgets and the revoke are here whether or not this device is
 // the one answering.
 let nwcService: NwcService | null = null
+let nwcTransport: NostrTransport | null = null
 
 const viewConnections = (): void => {
   const w = wallet!
+  // The one connection whose code is on screen. A code spends, so it is only
+  // up when asked for, or straight after granting it.
+  let coded: string | null = null
 
   const draw = (): void => {
     show(() => {
@@ -3437,7 +3441,22 @@ const viewConnections = (): void => {
         if (!grant.revokedAt) {
           const copy = el(`<button class="btn btn-ghost">${icons.copy}<span>Copy its URI</span></button>`)
           copy.addEventListener('click', () => void copyText(connectionUri(grant), 'Connection URI', true))
-          row.append(copy)
+          const code = el(`<button class="btn btn-ghost">${icons.qr}<span>${coded === grant.id ? 'Hide its QR code' : 'Show its QR code'}</span></button>`)
+          code.addEventListener('click', () => {
+            coded = coded === grant.id ? null : grant.id
+            draw()
+          })
+          if (coded === grant.id) {
+            row.append(
+              qrCard(connectionUri(grant)),
+              el(`<p class="warn">Scan this with the app you are letting in. ${
+                grant.budgetMsat === undefined ? 'Whoever scans it can use this connection' : 'Whoever scans it can spend the budget'
+              }, so hide it once the app is connected.${
+                nwcService ? '' : ' Nothing answers it yet: press <b>Answer while this is open</b> first.'
+              }</p>`)
+            )
+          }
+          row.append(code, copy)
         }
         list.append(row)
       }
@@ -3490,9 +3509,11 @@ const viewConnections = (): void => {
               ? {maxPaymentMsat: wholeSats('[data-max]')!}
               : {})
           })
-          if (nwcService) await nwcService.serve(grant)
+          const reached = nwcService ? await nwcService.serve(grant) : null
           await copyText(connectionUri(grant), 'Connection URI', true)
           toast(`${grant.name} granted, and its URI copied.`, 'ok')
+          coded = grant.id
+          if (reached?.length === 0) toast(`No relay will carry ${grant.name} right now, so nothing can reach it.`, 'err')
           draw()
         })
       )
@@ -3511,19 +3532,33 @@ const viewConnections = (): void => {
           if (nwcService) {
             nwcService.close()
             nwcService = null
+            nwcTransport?.close()
+            nwcTransport = null
             toast('Stopped. Nothing is answered until it runs again.')
             draw()
             return
           }
           if (!live.length) throw new WalletUsageError('Nothing to answer yet - grant a connection first.')
+          const transport = poolTransport({keepAlive: true})
           const service = new NwcService({
             wallet: walletBridge(w),
-            transport: poolTransport(),
+            transport,
             persist: () => store!.save()
           })
-          for (const grant of live) await service.serve(grant)
+          const reached = await Promise.all(live.map(grant => service.serve(grant)))
+          const deaf = live.filter((_, index) => reached[index]!.length === 0).map(grant => grant.name)
+          if (deaf.length === live.length) {
+            service.close()
+            transport.close()
+            throw new WalletUsageError(
+              'No relay will carry these connections. Check you are online, or revoke them and grant again.'
+            )
+          }
           nwcService = service
-          toast(`Answering ${live.length} connection${live.length === 1 ? '' : 's'}.`, 'ok')
+          nwcTransport = transport
+          const answering = live.length - deaf.length
+          toast(`Answering ${answering} connection${answering === 1 ? '' : 's'}.`, 'ok')
+          if (deaf.length) toast(`No relay will carry ${deaf.join(', ')}. Revoke and grant again to move it.`, 'err')
           draw()
         })
       )

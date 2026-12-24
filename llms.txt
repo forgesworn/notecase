@@ -97,7 +97,7 @@ notecase inbox | reclaim [id]
 notecase request <sats> [--memo <text>] [--wait <seconds>] [--mint <host>] | requests [--all] | pay <lnurlcashreq1...>
 notecase balance | list [--all] | reconcile | verify <note>
 notecase nwc set [<uri>] / status / clear       # spend THROUGH another wallet
-notecase nwc grant <name> [--methods a,b] [--budget <sats>] [--max <sats>]
+notecase nwc grant <name> [--methods a,b] [--budget <sats>] [--max <sats>] [--relays wss://a,wss://b]
 notecase nwc grants / revoke <name|id> / refill <name|id> [--budget <sats>] / serve
   - the service side: NIP-47 over THIS wallet. allowlist defaults to
     get_info,make_invoice,lookup_invoice; pay_invoice and get_balance are

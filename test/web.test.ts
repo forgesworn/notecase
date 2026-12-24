@@ -341,6 +341,15 @@ describe('the web wallet', () => {
     expect(document.body.textContent).toContain('the shop till')
     expect(document.body.textContent).toContain('Cannot spend')
 
+    // Its code is up straight away, for the phone across the table, and
+    // says that nothing is answering yet. It can be put away again.
+    await until(() => document.querySelector('.qr svg') !== null, 'the connection code')
+    expect(document.body.textContent).toContain('Nothing answers it yet')
+    button('Hide its QR code')!.click()
+    await until(() => document.querySelector('.qr') === null, 'the code put away')
+    button('Show its QR code')!.click()
+    await until(() => document.querySelector('.qr svg') !== null, 'the code again')
+
     button('Revoke')!.click()
     await until(() => document.body.textContent?.includes('revoked') ?? false, 'the revocation')
     expect(button('Revoke')).toBeUndefined()

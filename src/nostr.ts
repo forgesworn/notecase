@@ -23,6 +23,11 @@ export const INBOX_RELAYS_KIND = 10050
 // Where a recipient's kind 10050 is looked for when we know nothing else.
 export const BOOTSTRAP_RELAYS = ['wss://purplepag.es', 'wss://relay.damus.io', 'wss://nos.lol']
 
+// Where a connection this wallet hands out is answered, when the grant does
+// not say. A different list, because it is a different job: a relay has to
+// carry NIP-47 requests, and purplepag.es refuses them by kind.
+export const NWC_RELAYS = ['wss://relay.primal.net', 'wss://relay.snort.social']
+
 // Wraps are backdated up to two days (NIP-59), so an inbox query has to
 // look that far behind the last check to see everything.
 const WRAP_BACKDATE_SECS = 2 * 24 * 60 * 60 + 3600
@@ -90,13 +95,79 @@ export const publishToEach = async (
   return {ok, failed}
 }
 
-export const poolTransport = (): NostrTransport => {
-  const pool = new SimplePool()
+const RETRY_MS = [1_000, 2_000, 5_000, 10_000, 30_000]
+
+// Listens on one relay until told to stop, opening it again whenever it
+// drops or cannot be reached. nostr-tools has a reconnect of its own, but it
+// gives up for good when a connection fails abruptly, which is how a laptop
+// changing networks looks. A `since` keeps the same look-back each time, so
+// what was sent during the gap is still heard.
+export const keepListening = (
+  open: (filter: Filter, dropped: () => void) => {close: () => void},
+  filter: Filter
+): {close: () => void} => {
+  const began = Date.now()
+  let current: {close: () => void} | null = null
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let stopped = false
+  let failures = 0
+  const start = (): void => {
+    const opened = Date.now()
+    let over = false
+    const moved = filter.since === undefined ? {} : {since: filter.since + Math.floor((opened - began) / 1000)}
+    current = open({...filter, ...moved}, () => {
+      if (stopped || over) return
+      over = true
+      if (Date.now() - opened > 60_000) failures = 0
+      timer = setTimeout(start, RETRY_MS[Math.min(failures, RETRY_MS.length - 1)])
+      failures += 1
+    })
+  }
+  start()
+  return {
+    close: () => {
+      stopped = true
+      clearTimeout(timer)
+      current?.close()
+    }
+  }
+}
+
+// Passes each event on the first time its id is heard. The memory is bounded:
+// it covers relays echoing each other and the look-back after a drop, and is
+// not a replay defence, which the wallet keeps for itself.
+export const onlyOnce = (onEvent: (event: Event) => void, limit = 1_000): ((event: Event) => void) => {
+  const heard = new Set<string>()
+  return event => {
+    if (heard.has(event.id)) return
+    heard.add(event.id)
+    if (heard.size > limit) heard.delete(heard.values().next().value!)
+    onEvent(event)
+  }
+}
+
+// `keepAlive` is for a listener that stays up: it checks its connections are
+// alive and opens them again when they are not. A one-shot call needs neither.
+export const poolTransport = ({keepAlive = false}: {keepAlive?: boolean} = {}): NostrTransport => {
+  const pool = new SimplePool({enablePing: keepAlive})
   // A public field; the Node constructor's type only admits two options.
   pool.maxWaitForConnection = RELAY_CONNECT_MS
+  // The pool hangs up on a relay it thinks is idle, and finishing a ping makes
+  // it think so even with a subscription open. Zero means the default here;
+  // below zero means never.
+  if (keepAlive) pool.idleTimeout = -1
   return {
     query: (relays, filter) => pool.querySync(relays, filter, {maxWait: 8_000}),
-    subscribe: (relays, filter, onEvent) => pool.subscribe(relays, filter, {onevent: onEvent}),
+    subscribe: (relays, filter, onEvent) => {
+      if (!keepAlive) return pool.subscribe(relays, filter, {onevent: onEvent})
+      // One relay each, so one dropping does not disturb the others. They all
+      // carry the same events, and each is passed on once.
+      const once = onlyOnce(onEvent)
+      const listeners = relays.map(relay =>
+        keepListening((from, dropped) => pool.subscribe([relay], from, {onevent: once, onclose: dropped}), filter)
+      )
+      return {close: () => listeners.forEach(listener => listener.close())}
+    },
     publish: (relays, event) => publishToEach(pool.publish(relays, event), relays),
     close: () => pool.destroy()
   }

@@ -155,6 +155,8 @@ export const validateGrant = (input: {
   relays: string[]
 }): void => {
   if (input.relays.length === 0) throw new NwcServiceError('OTHER', 'A connection needs at least one relay.')
+  const bad = input.relays.find(relay => !/^wss?:$/.test(URL.canParse(relay) ? new URL(relay).protocol : ''))
+  if (bad !== undefined) throw new NwcServiceError('OTHER', `${bad} is not a relay address. One looks like wss://relay.example.`)
   if (input.methods.length === 0) throw new NwcServiceError('OTHER', 'A connection needs at least one method.')
   for (const method of input.methods) {
     if (!(SUPPORTED_METHODS as readonly string[]).includes(method)) {
@@ -200,6 +202,25 @@ export const infoEvent = (connection: NwcConnection): Event =>
     },
     hexToBytes(connection.serviceSecretHex)
   )
+
+// An empty request from this connection to itself, to learn whether a relay
+// takes the kind. It is signed by the service, not the client, so `handle`
+// drops it like any other stranger's.
+const probeEvent = (connection: NwcConnection): Event => {
+  const now = Math.floor(Date.now() / 1000)
+  return finalizeEvent(
+    {
+      kind: NWC_REQUEST_KIND,
+      created_at: now,
+      tags: [
+        ['p', connection.servicePubkey],
+        ['expiration', String(now + 60)]
+      ],
+      content: ''
+    },
+    hexToBytes(connection.serviceSecretHex)
+  )
+}
 
 type Answer = {result_type: string; result?: unknown; error?: {code: string; message: string}}
 
@@ -266,11 +287,15 @@ export class NwcService {
   // Publishes the info event and starts listening. Idempotent per
   // connection: serving one already served replaces its subscription
   // rather than doubling it, which is what a re-grant needs.
-  async serve(connection: NwcConnection): Promise<void> {
-    if (connection.revokedAt) return
+  //
+  // Returns the relays that will actually carry it. A relay can store the
+  // info event and still refuse requests by kind, which leaves an app that
+  // connects and then never gets an answer, so both are asked for. None at
+  // all means nobody can reach this connection, and the caller should say so.
+  async serve(connection: NwcConnection): Promise<string[]> {
+    if (connection.revokedAt) return []
     this.stop(connection.id)
     this.connections.set(connection.id, connection)
-    await this.opts.transport.publish(connection.relays, infoEvent(connection))
     const since = Math.floor(this.now() / 1000) - MAX_REQUEST_AGE_SECS
     const subscription = this.opts.transport.subscribe(
       connection.relays,
@@ -278,7 +303,19 @@ export class NwcService {
       event => this.enqueue(connection.id, event)
     )
     this.subscriptions.set(connection.id, subscription)
-    this.opts.log?.(`serving ${connection.name} on ${connection.relays.join(', ')}`)
+    // Listening comes first: publishing waits for the slowest relay, and a
+    // dead one must not hold up answers on the others.
+    const [info, requests] = await Promise.all([
+      this.opts.transport.publish(connection.relays, infoEvent(connection)),
+      this.opts.transport.publish(connection.relays, probeEvent(connection))
+    ])
+    const carrying = info.ok.filter(relay => requests.ok.includes(relay))
+    this.opts.log?.(
+      carrying.length > 0
+        ? `serving ${connection.name} on ${carrying.join(', ')}`
+        : `no relay will carry ${connection.name} (tried ${connection.relays.join(', ')})`
+    )
+    return carrying
   }
 
   stop(connectionId: string): void {
